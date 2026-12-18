@@ -71,6 +71,24 @@ class LlamaParityTest(unittest.TestCase):
         actual = self.call_engine(ids, '--max-tokens', '4')
         self.assertEqual([int(v) for v in actual.stdout.split()], expected)
 
+    def test_persistent_worker_matches_one_shot(self):
+        worker = subprocess.Popen([str(self.binary), '--model', str(self.out), '--server'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                  env=dict(os.environ, OMP_NUM_THREADS='2'))
+        try:
+            self.assertEqual(worker.stdout.readline().strip(), 'READY')
+            for ids in ([1, 4, 5], [1, 8, 3, 7], [1, 4, 5]):
+                expected = self.call_engine(ids, '--max-tokens', '4').stdout.split()
+                worker.stdin.write('4 ' + ' '.join(map(str, ids)) + '\n')
+                worker.stdin.flush()
+                result = worker.stdout.readline().split()
+                self.assertIn(result[0], ('stop', 'length'))
+                self.assertEqual(result[1:], expected)
+        finally:
+            worker.stdin.close()
+            worker.wait(timeout=5)
+            worker.stdout.close()
+
     def test_bad_input_and_context_are_rejected(self):
         for text, extra in [('999', []), ('', []), ('1 2 xx', []), (' '.join(['1']*31), ['--max-tokens', '2'])]:
             result = subprocess.run([str(self.binary), '--model', str(self.out), *extra], input=text,
