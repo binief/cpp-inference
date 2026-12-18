@@ -32,6 +32,15 @@ class FakeTokenizer:
         return ' '.join(map(str, tokens))
 
 
+class LengthTokenizer:
+    def apply_chat_template(self, messages, tokenize, add_generation_prompt):
+        assert tokenize and add_generation_prompt
+        self.last_messages = messages
+        chars = sum(len(message['content']) for message in messages)
+        token_count = (chars + 15) // 16 + 4 * len(messages)
+        return [1] * token_count
+
+
 class OpenAITest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -268,6 +277,66 @@ class OpenAITest(unittest.TestCase):
             self.assertIn('Free Search fetched page: INR 6,250 per gram.', prompt[-1]['content'])
         finally:
             self.backend.search_backend = 'off'
+
+    def test_live_search_excerpts_are_trimmed_to_fit_context(self):
+        original_limit = self.backend.config['max_seq_len']
+        original_tokenizer = self.backend.tokenizer
+        original_backend = self.backend.search_backend
+        results = [
+            {'title': f'Source {index}', 'url': f'https://example.test/{index}',
+             'snippet': (f'Current price fact {index}. ' * 250)}
+            for index in range(1, 4)
+        ]
+        body = {'model': 'tinyllama',
+                'messages': [{'role': 'user', 'content': 'What are the current prices?'}],
+                'max_tokens': 10}
+        self.backend.config['max_seq_len'] = 120
+        self.backend.tokenizer = LengthTokenizer()
+        self.backend.search_backend = 'brave'
+        try:
+            with patch.object(app, 'search_web', return_value=results):
+                tokens, limit, used_results = self.backend.prepare(body)
+            self.assertEqual(limit, 10)
+            self.assertEqual(len(used_results), 3)
+            self.assertLessEqual(len(tokens) + limit, self.backend.config['max_seq_len'])
+            self.assertTrue(all(len(used['snippet']) < len(original['snippet'])
+                                for used, original in zip(used_results, results)))
+            self.assertTrue(all(used['snippet'].endswith('…') for used in used_results))
+            self.assertIn('Source 3', self.backend.tokenizer.last_messages[-1]['content'])
+
+            # With less remaining context, retain the top-ranked sources and drop the tail.
+            self.backend.config['max_seq_len'] = 90
+            with patch.object(app, 'search_web', return_value=results):
+                tokens, limit, used_results = self.backend.prepare(body)
+            self.assertEqual([item['title'] for item in used_results], ['Source 1', 'Source 2'])
+            self.assertLessEqual(len(tokens) + limit, self.backend.config['max_seq_len'])
+            self.assertNotIn('Source 3', self.backend.tokenizer.last_messages[-1]['content'])
+        finally:
+            self.backend.config['max_seq_len'] = original_limit
+            self.backend.tokenizer = original_tokenizer
+            self.backend.search_backend = original_backend
+
+    def test_oversized_conversation_still_returns_context_length_error(self):
+        original_limit = self.backend.config['max_seq_len']
+        original_tokenizer = self.backend.tokenizer
+        original_backend = self.backend.search_backend
+        self.backend.config['max_seq_len'] = 120
+        self.backend.tokenizer = LengthTokenizer()
+        self.backend.search_backend = 'brave'
+        body = {'model': 'tinyllama',
+                'messages': [{'role': 'user', 'content': 'context ' * 1000}],
+                'max_tokens': 10}
+        results = [{'title': 'Example', 'url': 'https://example.test/', 'snippet': 'A fact.'}]
+        try:
+            with patch.object(app, 'search_web', return_value=results):
+                status, data = self.request('POST', '/v1/chat/completions', body)
+            self.assertEqual(status, 400)
+            self.assertEqual(data['error']['code'], 'context_length_exceeded')
+            self.assertIn('shorten the conversation', data['error']['message'])
+        finally:
+            self.backend.config['max_seq_len'] = original_limit
+            self.backend.tokenizer = original_tokenizer
+            self.backend.search_backend = original_backend
 
     def test_followup_search_uses_previous_user_question(self):
         messages = [
