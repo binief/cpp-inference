@@ -31,10 +31,24 @@ if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   "${PYTHON_BIN:-python3}" -m venv --system-site-packages "$VENV_DIR"
 fi
 PY="$VENV_DIR/bin/python"
+# Kaggle's inherited sitecustomize may import wrapt on Python startup. Its
+# absence usually prints a non-fatal warning, but can break notebook hooks.
+# Install it separately first so subsequent pip and Python invocations can load it.
+if ! "$PY" -c 'import wrapt' >/dev/null 2>&1; then
+  echo 'Installing wrapt for Python startup hooks...'
+  if ! "$PY" -m pip install wrapt; then
+    echo 'Could not install wrapt. Check pip output and Kaggle internet access, then retry ./start.sh.' >&2
+    exit 1
+  fi
+fi
 echo 'Checking Python dependencies...'
 if ! "$PY" -c 'import numpy, torch, transformers, sentencepiece; assert transformers.__version__ == "4.44.2" and int(numpy.__version__.split(".")[0]) < 2' >/dev/null 2>&1; then
   echo 'Installing PyTorch, Transformers and tokenizer dependencies (may take several minutes)...'
   "$PY" -m pip install 'numpy<2' torch 'transformers==4.44.2' sentencepiece
+  if ! "$PY" -c 'import numpy, torch, transformers, sentencepiece; assert transformers.__version__ == "4.44.2" and int(numpy.__version__.split(".")[0]) < 2'; then
+    echo 'Python dependencies are still unavailable after installation; check the error above.' >&2
+    exit 1
+  fi
 fi
 mkdir -p build
 if command -v cmake >/dev/null 2>&1; then
