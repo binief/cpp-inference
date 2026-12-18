@@ -48,6 +48,8 @@ class OpenAITest(unittest.TestCase):
         cls.backend.max_output = 10
         cls.backend.search_backend = 'off'
         cls.backend.mcp_server = None
+        cls.backend.playwright_command = app.DEFAULT_PLAYWRIGHT_COMMAND
+        cls.backend.fetch_command = app.DEFAULT_FETCH_COMMAND
         cls.backend.search_count = 3
         cls.backend.process = subprocess.Popen([str(cls.binary), '--model', str(ROOT / 'examples/tiny_model'), '--server'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1, env=dict(os.environ, OMP_NUM_THREADS='2'))
@@ -219,6 +221,29 @@ class OpenAITest(unittest.TestCase):
             prompt = self.backend.tokenizer.last_messages
             self.assertIn(app.SEARCH_POLICY, prompt[0]['content'])
             self.assertIn('INR 6,250 per gram', prompt[-1]['content'])
+        finally:
+            self.backend.search_backend = 'off'
+
+    def test_playwright_fetch_search_is_injected_and_sources_are_returned(self):
+        results = [{'title': 'Kerala gold rate today', 'url': 'https://example.test/gold',
+                    'snippet': 'Fetched page: INR 6,250 per gram.'}]
+        body = {'model': 'tinyllama', 'messages': [{'role': 'user', 'content': 'What is today\'s gold rate in INR?'}],
+                'max_tokens': 3}
+        self.backend.search_backend = 'mcp'
+        try:
+            with patch.object(app, 'search_with_mcp', return_value=results) as search:
+                status, data = self.request('POST', '/v1/chat/completions', body)
+            self.assertEqual(status, 200)
+            self.assertEqual(search.call_args.args[0], body['messages'][0]['content'])
+            self.assertEqual(search.call_args.args[1], app.DEFAULT_PLAYWRIGHT_COMMAND)
+            self.assertEqual(search.call_args.args[2], app.DEFAULT_FETCH_COMMAND)
+            self.assertEqual(search.call_args.args[3], 3)
+            answer = data['choices'][0]['message']['content']
+            self.assertIn('Live web search excerpts and sources', answer)
+            self.assertIn('https://example.test/gold', answer)
+            prompt = self.backend.tokenizer.last_messages
+            self.assertIn(app.SEARCH_POLICY, prompt[0]['content'])
+            self.assertIn('Fetched page: INR 6,250 per gram.', prompt[-1]['content'])
         finally:
             self.backend.search_backend = 'off'
 

@@ -6,12 +6,15 @@ cd "$ROOT"
 if [[ "${1:-}" == "--help" ]]; then
   cat <<'EOF'
 Usage: ./start.sh
-Starts a local OpenAI-compatible TinyLlama chat endpoint. By default it installs
-web-search-mcp and Playwright browsers, then downloads/exports the model on the
-first run. Environment overrides: HOST, PORT, MODEL_DIR, MODEL_SOURCE,
-MODEL_CONTEXT, MAX_OUTPUT_TOKENS, OPENAI_API_KEY, OMP_NUM_THREADS, PYTHON_BIN,
-VENV_DIR, WEB_SEARCH_BACKEND, WEB_SEARCH_COUNT, MCP_SERVER_PATH, MCP_INSTALL_DIR,
-and optional BRAVE_SEARCH_API_KEY/BRAVE_SEARCH_COUNTRY. See README.md.
+Starts a local OpenAI-compatible TinyLlama chat endpoint. By default it uses
+Playwright MCP for browser search and Fetch MCP for page retrieval, then
+downloads/exports the model on the first run. Environment overrides: HOST, PORT,
+MODEL_DIR, MODEL_SOURCE, MODEL_CONTEXT, MAX_OUTPUT_TOKENS, OPENAI_API_KEY,
+OMP_NUM_THREADS, PYTHON_BIN, VENV_DIR, WEB_SEARCH_BACKEND, WEB_SEARCH_COUNT,
+MCP_PLAYWRIGHT_COMMAND, MCP_FETCH_COMMAND, MCP_SEARCH_URL, PLAYWRIGHT_INSTALL_DIR,
+MCP_SERVER_PATH, MCP_INSTALL_DIR, and optional BRAVE_SEARCH_API_KEY/
+BRAVE_SEARCH_COUNTRY. The old web-search-mcp backend remains selectable with
+WEB_SEARCH_BACKEND=legacy-mcp. See README.md.
 EOF
   exit 0
 fi
@@ -32,9 +35,12 @@ WEB_SEARCH_BACKEND="${WEB_SEARCH_BACKEND:-mcp}"
 WEB_SEARCH_COUNT="${WEB_SEARCH_COUNT:-3}"
 MCP_INSTALL_DIR="${MCP_INSTALL_DIR:-$ROOT/build/web-search-mcp}"
 MCP_SERVER_PATH="${MCP_SERVER_PATH:-}"
+MCP_PLAYWRIGHT_COMMAND="${MCP_PLAYWRIGHT_COMMAND:-npx --yes @playwright/mcp@latest --headless --no-sandbox}"
+MCP_FETCH_COMMAND="${MCP_FETCH_COMMAND:-uvx mcp-server-fetch}"
+PLAYWRIGHT_INSTALL_DIR="${PLAYWRIGHT_INSTALL_DIR:-$ROOT/build/playwright-mcp}"
 case "$WEB_SEARCH_BACKEND" in
-  mcp|brave|off) ;;
-  *) echo 'WEB_SEARCH_BACKEND must be mcp, brave, or off.' >&2; exit 2 ;;
+  mcp|legacy-mcp|brave|off) ;;
+  *) echo 'WEB_SEARCH_BACKEND must be mcp, legacy-mcp, brave, or off.' >&2; exit 2 ;;
 esac
 if ! [[ "$WEB_SEARCH_COUNT" =~ ^[1-5]$ ]]; then
   echo 'WEB_SEARCH_COUNT must be between 1 and 5.' >&2; exit 2
@@ -42,16 +48,58 @@ fi
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 BASE_PY="${PYTHON_BIN:-python3}"
 
-# By default, install the pinned MCP search server and its Playwright browsers
-# locally under build/ (ignored by Git), then use it for every chat request.
+# The default workflow starts the supplied stdio MCP servers on demand:
+# Playwright searches with a headless Chromium browser, and Fetch retrieves
+# only the candidate URLs returned by that search.
 if [[ "$WEB_SEARCH_BACKEND" == mcp ]]; then
   if ! command -v node >/dev/null 2>&1; then
-    echo 'The default MCP web search requires Node.js 18+; install Node.js or set WEB_SEARCH_BACKEND=brave with a Brave API key.' >&2
+    echo 'Playwright MCP requires Node.js 20+; install Node.js 20+ or select WEB_SEARCH_BACKEND=brave.' >&2
+    exit 1
+  fi
+  NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+  if ! [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || (( NODE_MAJOR < 20 )); then
+    echo "Playwright MCP requires Node.js 20+ (found $(node --version))." >&2
+    exit 1
+  fi
+  if ! command -v npm >/dev/null 2>&1 || ! command -v npx >/dev/null 2>&1; then
+    echo 'Playwright MCP setup requires npm 8+ and npx.' >&2
+    exit 1
+  fi
+  NPM_VERSION="$(npm --version)"
+  NPM_MAJOR="${NPM_VERSION%%.*}"
+  if ! [[ "$NPM_MAJOR" =~ ^[0-9]+$ ]] || (( NPM_MAJOR < 8 )); then
+    echo "Playwright MCP setup requires npm 8+ (found $NPM_VERSION)." >&2
+    exit 1
+  fi
+  if [[ "$MCP_FETCH_COMMAND" == 'uvx mcp-server-fetch' ]] && ! command -v uvx >/dev/null 2>&1; then
+    echo 'Fetch MCP requires uvx (install uv) or set MCP_FETCH_COMMAND to another Fetch MCP stdio command.' >&2
+    exit 1
+  fi
+  PLAYWRIGHT_DEPS_READY="$PLAYWRIGHT_INSTALL_DIR/.cpp-inference-playwright-deps-ready"
+  mkdir -p "$PLAYWRIGHT_INSTALL_DIR"
+  if [[ ! -f "$PLAYWRIGHT_DEPS_READY" ]]; then
+    echo 'Installing Playwright Chromium Linux dependencies (requires apt/root)...'
+    if ! npx --yes --package=@playwright/mcp@latest playwright install-deps chromium; then
+      echo 'Could not install Playwright Linux dependencies. Run start.sh as root or install the missing libraries reported above.' >&2
+      exit 1
+    fi
+    printf '%s\n' 'system-dependencies-installed' > "$PLAYWRIGHT_DEPS_READY"
+  fi
+  # Recheck the browser binary on each start so an @latest version change can
+  # download its required Chromium revision without reinstalling OS libraries.
+  echo 'Installing/checking the Playwright Chromium browser...'
+  npx --yes --package=@playwright/mcp@latest playwright install chromium
+fi
+
+# Optional compatibility backend for installations made by earlier releases.
+if [[ "$WEB_SEARCH_BACKEND" == legacy-mcp ]]; then
+  if ! command -v node >/dev/null 2>&1; then
+    echo 'The legacy web-search-mcp backend requires Node.js 18+.' >&2
     exit 1
   fi
   NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
   if ! [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || (( NODE_MAJOR < 18 )); then
-    echo "MCP web search requires Node.js 18+ (found $(node --version))." >&2
+    echo "Legacy web-search-mcp requires Node.js 18+ (found $(node --version))." >&2
     exit 1
   fi
   if [[ -n "$MCP_SERVER_PATH" ]]; then
@@ -211,4 +259,5 @@ echo 'Loading model; first response may take a while...'
 exec "$PY" tools/openai_server.py --model "$MODEL_DIR" --engine "$ROOT/build/cpu_llm_tokens" \
   --host "$HOST" --port "$PORT" --max-output "$MAX_OUTPUT_TOKENS" \
   --search-backend "$WEB_SEARCH_BACKEND" --search-count "$WEB_SEARCH_COUNT" \
-  --mcp-server "$MCP_SERVER_PATH"
+  --mcp-server "$MCP_SERVER_PATH" --playwright-command "$MCP_PLAYWRIGHT_COMMAND" \
+  --fetch-command "$MCP_FETCH_COMMAND"

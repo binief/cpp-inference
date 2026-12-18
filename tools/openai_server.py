@@ -20,7 +20,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 TOOLS_DIR = str(Path(__file__).resolve().parent)
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
-from web_answer import SearchError, search_mcp, search_web
+from web_answer import (
+    DEFAULT_FETCH_COMMAND,
+    DEFAULT_PLAYWRIGHT_COMMAND,
+    SearchError,
+    search_mcp,
+    search_web,
+    search_with_mcp,
+)
 
 MODEL_ID = 'tinyllama'
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -126,19 +133,23 @@ def source_section(results):
 
 
 class Backend:
-    def __init__(self, model, engine, max_output, search_backend='mcp', mcp_server=None, search_count=3):
+    def __init__(self, model, engine, max_output, search_backend='mcp', mcp_server=None,
+                 search_count=3, playwright_command=None, fetch_command=None):
         from transformers import AutoTokenizer
         self.config = json.loads((model / 'config.json').read_text())
         self.tokenizer = AutoTokenizer.from_pretrained(model / 'tokenizer', local_files_only=True)
-        if search_backend not in ('brave', 'mcp', 'off'):
-            raise ValueError('search backend must be brave, mcp, or off')
+        if search_backend not in ('brave', 'mcp', 'legacy-mcp', 'off'):
+            raise ValueError('search backend must be mcp, legacy-mcp, brave, or off')
         if not 1 <= search_count <= 5:
             raise ValueError('search count must be between 1 and 5')
-        if search_backend == 'mcp' and not mcp_server:
+        if search_backend == 'legacy-mcp' and not mcp_server:
             mcp_server = default_mcp_server_path()
         self.max_output = max_output
         self.search_backend = search_backend
         self.mcp_server = mcp_server
+        self.playwright_command = (playwright_command or os.environ.get('MCP_PLAYWRIGHT_COMMAND') or
+                                   DEFAULT_PLAYWRIGHT_COMMAND)
+        self.fetch_command = fetch_command or os.environ.get('MCP_FETCH_COMMAND') or DEFAULT_FETCH_COMMAND
         self.search_count = search_count
         self.process = subprocess.Popen([str(engine), '--model', str(model), '--server'],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -216,6 +227,9 @@ class Backend:
                         query, os.environ.get('BRAVE_SEARCH_API_KEY', ''), self.search_count,
                         country=os.environ.get('BRAVE_SEARCH_COUNTRY', 'IN'))
                 elif self.search_backend == 'mcp':
+                    results = search_with_mcp(
+                        query, self.playwright_command, self.fetch_command, self.search_count)
+                elif self.search_backend == 'legacy-mcp':
                     results = search_mcp(query, self.mcp_server, self.search_count)
                 else:
                     raise APIError('Invalid web search backend', 500, 'server_error')
@@ -472,11 +486,17 @@ def main():
     ap.add_argument('--host', default='127.0.0.1')
     ap.add_argument('--port', type=int, default=8000)
     ap.add_argument('--max-output', type=int, default=256)
-    ap.add_argument('--search-backend', choices=('brave', 'mcp', 'off'),
+    ap.add_argument('--search-backend', choices=('brave', 'mcp', 'legacy-mcp', 'off'),
                     default=os.environ.get('WEB_SEARCH_BACKEND', 'mcp'),
-                    help='Search every user request before generation (default: mcp); off disables grounding')
+                    help='Search every user request before generation (default: Playwright+Fetch MCP); off disables grounding')
     ap.add_argument('--mcp-server', default=default_mcp_server_path(),
-                    help='Path to web-search-mcp/dist/index.js when using the mcp backend')
+                    help='Path to web-search-mcp/dist/index.js for the legacy-mcp backend')
+    ap.add_argument('--playwright-command', default=os.environ.get(
+        'MCP_PLAYWRIGHT_COMMAND', DEFAULT_PLAYWRIGHT_COMMAND),
+        help='Playwright MCP stdio command')
+    ap.add_argument('--fetch-command', default=os.environ.get(
+        'MCP_FETCH_COMMAND', DEFAULT_FETCH_COMMAND),
+        help='Fetch MCP stdio command')
     ap.add_argument('--search-count', type=int, default=os.environ.get('WEB_SEARCH_COUNT', 3),
                     help='Number of live search results to ground each answer (1-5)')
     args = ap.parse_args()
@@ -484,8 +504,8 @@ def main():
         ap.error('invalid port or max-output')
     if not 1 <= args.search_count <= 5:
         ap.error('search-count must be between 1 and 5')
-    if args.search_backend == 'mcp' and not Path(args.mcp_server).is_file():
-        ap.error(f'MCP server not found: {args.mcp_server}. Run ./start.sh to install it or set MCP_SERVER_PATH.')
+    if args.search_backend == 'legacy-mcp' and not Path(args.mcp_server).is_file():
+        ap.error(f'Legacy MCP server not found: {args.mcp_server}. Run ./start.sh with WEB_SEARCH_BACKEND=legacy-mcp or set MCP_SERVER_PATH.')
     backend = None
     server = None
     # Ensure the child worker is reaped on container shutdown as well as Ctrl-C.
@@ -495,7 +515,9 @@ def main():
     try:
         backend = Backend(args.model.resolve(), args.engine.resolve(), args.max_output,
                           search_backend=args.search_backend, mcp_server=args.mcp_server,
-                          search_count=args.search_count)
+                          search_count=args.search_count,
+                          playwright_command=args.playwright_command,
+                          fetch_command=args.fetch_command)
         if args.search_backend == 'brave' and not os.environ.get('BRAVE_SEARCH_API_KEY'):
             print('WARNING: BRAVE_SEARCH_API_KEY is missing; chat requests will fail closed until it is configured.',
                   file=sys.stderr)

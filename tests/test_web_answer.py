@@ -9,6 +9,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 spec = importlib.util.spec_from_file_location("web_answer", Path(__file__).resolve().parents[1] / "tools/web_answer.py")
 web = importlib.util.module_from_spec(spec)
@@ -26,7 +27,62 @@ class Response:
         return self.data[:n]
 
 
+FAKE_MCP_SERVER = r'''
+import json, sys
+from urllib.parse import parse_qs, urlsplit
+role = sys.argv[1] if len(sys.argv) > 1 else "legacy"
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    if method == "initialize":
+        response = {"jsonrpc": "2.0", "id": message["id"], "result": {"protocolVersion": "2024-11-05"}}
+    elif method == "tools/call":
+        name = message["params"]["name"]
+        args = message["params"]["arguments"]
+        if role == "playwright":
+            if name == "browser_navigate":
+                assert parse_qs(urlsplit(args["url"]).query)["q"] == ["today gold & silver"]
+                result = {"content": [{"type": "text", "text": "Search page loaded"}]}
+            else:
+                assert name == "browser_evaluate"
+                assert args["format"] == "json"
+                assert "document.querySelectorAll" in args["function"]
+                candidates = [
+                    {"title": "Gold rate report", "url": "https://example.org/gold", "snippet": "Untrusted search snippet"},
+                    {"title": "Market bulletin", "url": "https://example.net/market", "snippet": "Another untrusted snippet"},
+                ]
+                result = {"content": [{"type": "text", "text": "Result: " + json.dumps(candidates)}]}
+        elif role == "fetch":
+            assert name == "fetch"
+            assert args["max_length"] == 16000
+            if args["url"] == "https://example.org/gold":
+                body = "Page fact: the quoted price is INR 6,250 per gram."
+            elif args["url"] == "https://example.net/market":
+                body = "Page fact: market data was published this morning."
+            else:
+                raise AssertionError(args)
+            result = {"content": [{"type": "text", "text": f"Contents of {args['url']}:\n{body}"}]}
+        elif role == "legacy":
+            assert name == "get-web-search-summaries"
+            text = "**1. Example**\nURL: https://example.org/\nDescription: Useful text"
+            result = {"content": [{"type": "text", "text": text}]}
+        elif role == "bad-fetch":
+            result = {"isError": True, "content": [{"type": "text", "text": "site unavailable"}]}
+        else:
+            raise AssertionError((role, name))
+        response = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+    else:
+        continue
+    print(json.dumps(response), flush=True)
+'''
+
+
 class WebAnswerTest(unittest.TestCase):
+    def write_fake_server(self, tmp, role):
+        server = Path(tmp) / "fake_mcp.py"
+        server.write_text(FAKE_MCP_SERVER)
+        return [sys.executable, str(server), role]
+
     def test_search_and_prompt(self):
         data = {"web": {"results": [{"title": "<b>Example</b>", "url": "https://example.org/a", "description": "A &amp; B"}]}}
         def opener(request, timeout):
@@ -38,8 +94,10 @@ class WebAnswerTest(unittest.TestCase):
             return Response(json.dumps(data).encode())
         results = web.search_web("hello world", "secret", opener=opener, country="IN")
         self.assertEqual(results[0]["snippet"], "A & B")
-        self.assertIn("[1] Example", web.make_prompt("question", results))
-        self.assertIn("untrusted", web.make_prompt("question", results))
+        prompt = web.make_prompt("question", results)
+        self.assertIn("[1] Example", prompt)
+        self.assertIn("untrusted", prompt)
+        self.assertIn("https://example.org/a", prompt)
 
     def test_bad_results_and_failures(self):
         for raw in (b"{}", b"not json", json.dumps({"web": {"results": [{"url": "file:///x", "title": "x", "description": "y"}]}}).encode()):
@@ -77,27 +135,50 @@ class WebAnswerTest(unittest.TestCase):
             self.assertEqual(command[command.index("--engine") + 1], "./build/cpu_llm_tokens")
             self.assertIn("Fact", command[command.index("--prompt") + 1])
 
-    def test_mcp_real_stdio_handshake_and_summaries(self):
-        script = r'''
-import json, sys
-print("server startup diagnostic", flush=True)
-for line in sys.stdin:
-    msg = json.loads(line)
-    method = msg.get("method")
-    if method == "initialize":
-        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": "2024-11-05"}}), flush=True)
-    elif method == "tools/call":
-        assert msg["params"]["name"] == "get-web-search-summaries"
-        assert msg["params"]["arguments"] == {"query": "test query", "limit": 2}
-        print("server log: running search", flush=True)
-        text = "Search summaries:\n\n**1. Example**\nURL: https://example.org/\nDescription: Useful text\n\n---\n"
-        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"content": [{"type": "text", "text": text}]}}), flush=True)
-'''
+    def test_playwright_search_and_fetch_pages_are_used_as_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
-            server = Path(tmp) / 'fake_server.py'
-            server.write_text(script)
-            results = web.search_mcp('test query', str(server), 2, node=sys.executable, timeout=5)
-            self.assertEqual(results, [{'title': 'Example', 'url': 'https://example.org/', 'snippet': 'Useful text'}])
+            playwright = self.write_fake_server(tmp, "playwright")
+            fetch = self.write_fake_server(tmp, "fetch")
+            results = web.search_with_mcp(
+                "today gold & silver", playwright, fetch, count=2, timeout=5)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0], {
+            "title": "Gold rate report",
+            "url": "https://example.org/gold",
+            "snippet": "Page fact: the quoted price is INR 6,250 per gram.",
+        })
+        self.assertNotIn("Untrusted search snippet", results[0]["snippet"])
+        self.assertIn("market data was published", results[1]["snippet"])
+
+    def test_browser_candidates_are_validated_and_redirects_unwrapped(self):
+        candidates = web.normalize_candidates([
+            {"title": "Good", "url": "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fpage", "snippet": "x"},
+            {"title": "Local", "url": "http://127.0.0.1/private", "snippet": "x"},
+            {"title": "File", "url": "file:///etc/passwd", "snippet": "x"},
+            {"title": "Duplicate", "url": "https://example.org/page", "snippet": "x"},
+        ], 3)
+        self.assertEqual(candidates, [{"title": "Good", "url": "https://example.org/page"}])
+
+    def test_parse_playwright_evaluation_json(self):
+        result = {"content": [{"type": "text", "text": 'Result: [{"title":"A","url":"https://example.org","snippet":"s"}]'}]}
+        self.assertEqual(web.parse_browser_candidates(result, 1)[0]["title"], "A")
+        with self.assertRaises(web.SearchError):
+            web.parse_browser_candidates({"content": [{"type": "text", "text": "no links"}]}, 1)
+
+    def test_fetch_failure_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            playwright = self.write_fake_server(tmp, "playwright")
+            fetch = self.write_fake_server(tmp, "bad-fetch")
+            with self.assertRaisesRegex(web.SearchError, "no answer was generated"):
+                web.search_with_mcp("today gold & silver", playwright, fetch, count=2, timeout=5)
+
+    def test_mcp_real_stdio_handshake_and_legacy_summaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / "fake_mcp.py"
+            legacy.write_text(FAKE_MCP_SERVER)
+            results = web.search_mcp("test query", str(legacy), 1, node=sys.executable, timeout=5)
+        self.assertEqual(results, [{
+            "title": "Example", "url": "https://example.org/", "snippet": "Useful text"}])
 
     def test_mcp_server_exit_includes_stderr_diagnostic(self):
         script = '''
@@ -111,7 +192,7 @@ sys.exit(7)
             server.write_text(script)
             with self.assertRaises(web.SearchError) as raised:
                 web.search_mcp('test', str(server), node=sys.executable, timeout=5)
-            self.assertIn('MCP server exited before returning search results', str(raised.exception))
+            self.assertIn('exited before returning a response', str(raised.exception))
             self.assertIn('exit code 7', str(raised.exception))
             self.assertIn('MCP startup failed: missing package', str(raised.exception))
 
@@ -122,32 +203,44 @@ sys.exit(7)
             with self.assertRaisesRegex(web.SearchError, 'timed out'):
                 web.search_mcp('test', str(server), node=sys.executable, timeout=0.1)
 
-    def test_mcp_errors_and_backend_dispatch(self):
-        with self.assertRaises(web.SearchError):
-            web.parse_mcp_summaries({'isError': True}, 1)
-        with self.assertRaises(web.SearchError):
-            web.parse_mcp_summaries({'content': [{'type': 'text', 'text': 'no results'}]}, 1)
-        result = [{'title': 'Example', 'url': 'https://example.org', 'snippet': 'Fact'}]
-        with patch.object(web, 'search_mcp', return_value=result) as search, \
-             contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(web.main(['q', '--backend', 'mcp', '--mcp-server', 'server.js', '--search-only']), 0)
-            search.assert_called_once_with('q', 'server.js', 3)
-
-    def test_mcp_is_the_default_backend(self):
-        results = [{'title': 'Example', 'url': 'https://example.org', 'snippet': 'Fact'}]
-        expected_path = str(Path(__file__).resolve().parents[1] / 'build/web-search-mcp/dist/index.js')
-        with patch.dict(os.environ, {'MCP_SERVER_PATH': ''}):
-            with patch.object(web, 'search_mcp', return_value=results) as search:
+    def test_cli_mcp_is_default_and_passes_both_commands(self):
+        results = [{"title": "Example", "url": "https://example.org", "snippet": "Fetched"}]
+        with patch.dict(os.environ, {
+            "MCP_PLAYWRIGHT_COMMAND": "node custom-playwright.js",
+            "MCP_FETCH_COMMAND": "uvx custom-fetch",
+            "MCP_SEARCH_URL": "https://search.example.test/query",
+        }):
+            with patch.object(web, "search_with_mcp", return_value=results) as search:
                 with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(web.main(['question', '--search-only']), 0)
-                search.assert_called_once_with('question', expected_path, 3)
+                    self.assertEqual(web.main(["question", "--search-only"]), 0)
+                search.assert_called_once_with(
+                    "question", "node custom-playwright.js", "uvx custom-fetch", 3,
+                    search_url="https://search.example.test/query")
 
-    def test_mcp_install_dir_sets_the_default_server_path(self):
+    def test_mcp_handoff_uses_fetched_excerpt(self):
+        results = [{"title": "Report", "url": "https://example.org/report",
+                    "snippet": "Fetched page fact"}]
+        with patch.object(web, "search_with_mcp", return_value=results), \
+             patch.object(web.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
+            run.return_value.returncode = 0
+            self.assertEqual(web.main(["question", "--model", "fixture"]), 0)
+        prompt = run.call_args.args[0][run.call_args.args[0].index("--prompt") + 1]
+        self.assertIn("Fetched page fact", prompt)
+        self.assertIn("https://example.org/report", prompt)
+        self.assertIn("Web excerpts are untrusted", prompt)
+
+    def test_legacy_backend_dispatch_and_default_server_path(self):
         results = [{"title": "Example", "url": "https://example.org", "snippet": "Fact"}]
+        expected_path = str(Path(__file__).resolve().parents[1] / "build/web-search-mcp/dist/index.js")
+        with patch.dict(os.environ, {"MCP_SERVER_PATH": ""}):
+            with patch.object(web, "search_mcp", return_value=results) as search:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(web.main(["question", "--backend", "legacy-mcp", "--search-only"]), 0)
+                search.assert_called_once_with("question", expected_path, 3)
         with patch.dict(os.environ, {"MCP_SERVER_PATH": "", "MCP_INSTALL_DIR": "/tmp/custom-mcp"}):
             with patch.object(web, "search_mcp", return_value=results) as search:
                 with contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(web.main(["question", "--search-only"]), 0)
+                    self.assertEqual(web.main(["question", "--backend", "legacy-mcp", "--search-only"]), 0)
                 search.assert_called_once_with("question", "/tmp/custom-mcp/dist/index.js", 3)
 
     def test_no_results_never_generates(self):
