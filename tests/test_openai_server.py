@@ -21,7 +21,11 @@ spec.loader.exec_module(app)
 class FakeTokenizer:
     def apply_chat_template(self, messages, tokenize, add_generation_prompt):
         assert tokenize and add_generation_prompt
+        self.last_messages = messages
         return [1, 4, 5, 6]
+
+    def encode(self, text, add_special_tokens=False):
+        return text.split()
 
     def decode(self, tokens, skip_special_tokens, clean_up_tokenization_spaces=False):
         assert skip_special_tokens
@@ -42,6 +46,9 @@ class OpenAITest(unittest.TestCase):
         cls.backend.config = json.loads((ROOT / 'examples/tiny_model/config.json').read_text())
         cls.backend.tokenizer = FakeTokenizer()
         cls.backend.max_output = 10
+        cls.backend.search_backend = 'off'
+        cls.backend.mcp_server = None
+        cls.backend.search_count = 3
         cls.backend.process = subprocess.Popen([str(cls.binary), '--model', str(ROOT / 'examples/tiny_model'), '--server'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1, env=dict(os.environ, OMP_NUM_THREADS='2'))
         assert cls.backend.process.stdout.readline().strip() == 'READY'
@@ -127,7 +134,7 @@ class OpenAITest(unittest.TestCase):
         conn = HTTPConnection('127.0.0.1', self.http.server_port, timeout=10)
         try:
             with ExitStack() as stack:
-                stack.enter_context(patch.object(self.backend, 'prepare', return_value=([1, 4], 2)))
+                stack.enter_context(patch.object(self.backend, 'prepare', return_value=([1, 4], 2, [])))
                 stack.enter_context(patch.object(self.backend, 'start_stream'))
                 stack.enter_context(patch.object(self.backend, 'stream_events', side_effect=delayed_events))
                 conn.request('POST', '/v1/chat/completions', json.dumps(body),
@@ -193,6 +200,117 @@ class OpenAITest(unittest.TestCase):
                 status, result = self.request('POST', '/v1/chat/completions', dict(base, **extra))
                 self.assertIn(status, (400, 404))
                 self.assertIn('error', result)
+
+    def test_live_search_is_injected_and_sources_are_returned(self):
+        results = [{'title': 'Kerala gold rate today', 'url': 'https://example.test/gold',
+                    'snippet': 'Today\'s quoted rate is INR 6,250 per gram.'}]
+        body = {'model': 'tinyllama', 'messages': [{'role': 'user', 'content': 'What is today\'s gold rate in INR?'}],
+                'max_tokens': 3}
+        self.backend.search_backend = 'brave'
+        try:
+            with patch.object(app, 'search_web', return_value=results) as search:
+                status, data = self.request('POST', '/v1/chat/completions', body)
+            self.assertEqual(status, 200)
+            self.assertEqual(search.call_args.args[0], body['messages'][0]['content'])
+            self.assertEqual(search.call_args.args[2], 3)
+            answer = data['choices'][0]['message']['content']
+            self.assertIn('Live web search excerpts and sources', answer)
+            self.assertIn('https://example.test/gold', answer)
+            prompt = self.backend.tokenizer.last_messages
+            self.assertIn(app.SEARCH_POLICY, prompt[0]['content'])
+            self.assertIn('INR 6,250 per gram', prompt[-1]['content'])
+        finally:
+            self.backend.search_backend = 'off'
+
+    def test_followup_search_uses_previous_user_question(self):
+        messages = [
+            {'role': 'user', 'content': 'What is today\'s gold rate in INR?'},
+            {'role': 'assistant', 'content': 'Unverified previous answer.'},
+            {'role': 'user', 'content': 'Which site did you check?'},
+        ]
+        self.assertEqual(app.build_search_query(messages),
+                         'What is today\'s gold rate in INR? Which site did you check?')
+
+    def test_chained_contextual_followups_keep_the_topic(self):
+        messages = [
+            {"role": "user", "content": "Who won the 2024 Kerala school games?"},
+            {"role": "assistant", "content": "Unverified previous answer."},
+            {"role": "user", "content": "What about the runner-up?"},
+            {"role": "assistant", "content": "Another unverified answer."},
+            {"role": "user", "content": "How many points did they score?"},
+        ]
+        self.assertEqual(
+            app.build_search_query(messages),
+            "Who won the 2024 Kerala school games? What about the runner-up? "
+            "How many points did they score?",
+        )
+
+    def test_missing_brave_key_fails_closed(self):
+        body = {'model': 'tinyllama', 'messages': [{'role': 'user', 'content': 'today gold price India'}]}
+        self.backend.search_backend = 'brave'
+        try:
+            with patch.dict(os.environ, {'BRAVE_SEARCH_API_KEY': ''}):
+                status, data = self.request('POST', '/v1/chat/completions', body)
+            self.assertEqual(status, 503)
+            self.assertEqual(data['error']['code'], 'web_search_error')
+            self.assertIn('Set BRAVE_SEARCH_API_KEY', data['error']['message'])
+            self.assertIsNone(self.backend.process.poll())
+        finally:
+            self.backend.search_backend = 'off'
+
+    def test_search_failure_does_not_fall_back_to_model_memory(self):
+        body = {'model': 'tinyllama', 'messages': [{'role': 'user', 'content': 'latest Kerala news'}]}
+        self.backend.search_backend = 'brave'
+        try:
+            with patch.object(app, 'search_web', side_effect=app.SearchError('provider unavailable')):
+                status, data = self.request('POST', '/v1/chat/completions', body)
+            self.assertEqual(status, 503)
+            self.assertEqual(data['error']['code'], 'web_search_error')
+            self.assertIn('no model-only answer was generated', data['error']['message'])
+            self.assertIsNone(self.backend.process.poll())
+        finally:
+            self.backend.search_backend = 'off'
+
+    def test_empty_search_results_fail_closed_before_generation(self):
+        body = {"model": "tinyllama", "messages": [{"role": "user", "content": "latest Kerala news"}]}
+        self.backend.search_backend = "brave"
+        try:
+            with patch.object(app, "search_web", return_value=[]), \
+                 patch.object(self.backend.tokenizer, "apply_chat_template") as tokenize:
+                status, data = self.request("POST", "/v1/chat/completions", body)
+            self.assertEqual(status, 503)
+            self.assertEqual(data["error"]["code"], "web_search_error")
+            self.assertIn("no model-only answer was generated", data["error"]["message"])
+            tokenize.assert_not_called()
+        finally:
+            self.backend.search_backend = "off"
+
+    def test_stream_includes_live_sources(self):
+        result = [{'title': 'Kerala news today', 'url': 'https://example.test/news',
+                   'snippet': 'A current local report.'}]
+        body = {'model': 'tinyllama', 'messages': [{'role': 'user', 'content': 'Today\'s news in Kerala'}],
+                'max_tokens': 3, 'stream': True, 'stream_options': {'include_usage': True}}
+        self.backend.search_backend = 'brave'
+        conn = HTTPConnection('127.0.0.1', self.http.server_port, timeout=10)
+        try:
+            with patch.object(app, 'search_web', return_value=result):
+                conn.request('POST', '/v1/chat/completions', json.dumps(body),
+                             {'Authorization': 'Bearer test-key', 'Content-Type': 'application/json'})
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                events = [line[6:] for line in response.read().decode().splitlines()
+                          if line.startswith('data: ')]
+            self.assertEqual(events[-1], '[DONE]')
+            chunks = [json.loads(event) for event in events[:-1]]
+            visible = ''.join(chunk['choices'][0]['delta'].get('content', '')
+                              for chunk in chunks if chunk['choices'])
+            self.assertIn('Live web search excerpts and sources', visible)
+            self.assertIn('https://example.test/news', visible)
+            usage = next(chunk['usage'] for chunk in chunks if not chunk['choices'])
+            self.assertGreater(usage['completion_tokens'], 0)
+        finally:
+            self.backend.search_backend = 'off'
+            conn.close()
 
     def test_worker_rejects_invalid_then_resets(self):
         self.backend.process.stdin.write('2 999999\n')

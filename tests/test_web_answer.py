@@ -33,9 +33,10 @@ class WebAnswerTest(unittest.TestCase):
             self.assertEqual(request.get_header("X-subscription-token"), "secret")
             self.assertNotIn("secret", request.full_url)
             self.assertIn("q=hello+world", request.full_url)
+            self.assertIn("country=IN", request.full_url)
             self.assertEqual(timeout, 15)
             return Response(json.dumps(data).encode())
-        results = web.search_web("hello world", "secret", opener=opener)
+        results = web.search_web("hello world", "secret", opener=opener, country="IN")
         self.assertEqual(results[0]["snippet"], "A & B")
         self.assertIn("[1] Example", web.make_prompt("question", results))
         self.assertIn("untrusted", web.make_prompt("question", results))
@@ -57,12 +58,12 @@ class WebAnswerTest(unittest.TestCase):
              patch.object(web, "search_web", return_value=results), \
              patch.object(web.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
             run.return_value.returncode = 0
-            self.assertEqual(web.main(["question", "--model", "model dir"]), 0)
+            self.assertEqual(web.main(["question", "--backend", "brave", "--model", "model dir"]), 0)
             command = run.call_args.args[0]
             self.assertIn("model dir", command)
             self.assertIn("Fact", command[command.index("--prompt") + 1])
             run.reset_mock()
-            self.assertEqual(web.main(["question", "--search-only"]), 0)
+            self.assertEqual(web.main(["question", "--backend", "brave", "--search-only"]), 0)
             run.assert_not_called()
 
     def test_tinyllama_handoff(self):
@@ -70,7 +71,7 @@ class WebAnswerTest(unittest.TestCase):
         with patch.object(web, "search_web", return_value=results), \
              patch.object(web.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
             run.return_value.returncode = 0
-            self.assertEqual(web.main(["question", "--model", "model", "--engine-mode", "tinyllama"]), 0)
+            self.assertEqual(web.main(["question", "--backend", "brave", "--model", "model", "--engine-mode", "tinyllama"]), 0)
             command = run.call_args.args[0]
             self.assertTrue(command[1].endswith("run_tinyllama.py"))
             self.assertEqual(command[command.index("--engine") + 1], "./build/cpu_llm_tokens")
@@ -116,10 +117,27 @@ for line in sys.stdin:
             self.assertEqual(web.main(['q', '--backend', 'mcp', '--mcp-server', 'server.js', '--search-only']), 0)
             search.assert_called_once_with('q', 'server.js', 3)
 
+    def test_mcp_is_the_default_backend(self):
+        results = [{'title': 'Example', 'url': 'https://example.org', 'snippet': 'Fact'}]
+        expected_path = str(Path(__file__).resolve().parents[1] / 'build/web-search-mcp/dist/index.js')
+        with patch.dict(os.environ, {'MCP_SERVER_PATH': ''}):
+            with patch.object(web, 'search_mcp', return_value=results) as search:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(web.main(['question', '--search-only']), 0)
+                search.assert_called_once_with('question', expected_path, 3)
+
+    def test_mcp_install_dir_sets_the_default_server_path(self):
+        results = [{"title": "Example", "url": "https://example.org", "snippet": "Fact"}]
+        with patch.dict(os.environ, {"MCP_SERVER_PATH": "", "MCP_INSTALL_DIR": "/tmp/custom-mcp"}):
+            with patch.object(web, "search_mcp", return_value=results) as search:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(web.main(["question", "--search-only"]), 0)
+                search.assert_called_once_with("question", "/tmp/custom-mcp/dist/index.js", 3)
+
     def test_no_results_never_generates(self):
         with patch.object(web, "search_web", side_effect=web.SearchError("none")), \
              patch.object(web.subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(web.main(["question", "--model", "model"]), 1)
+            self.assertEqual(web.main(["question", "--backend", "brave", "--model", "model"]), 1)
             run.assert_not_called()
 
 

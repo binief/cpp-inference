@@ -35,14 +35,17 @@ def clean_text(value, limit):
     return value[:limit]
 
 
-def search_web(query, api_key, count=3, opener=None):
+def search_web(query, api_key, count=3, opener=None, country=None):
     if not query.strip():
         raise SearchError("The search question cannot be empty.")
     if not api_key:
         raise SearchError("Set BRAVE_SEARCH_API_KEY to a Brave Search API key.")
     if not 1 <= count <= 5:
         raise SearchError("Result count must be between 1 and 5.")
-    params = urlencode({"q": query, "count": count, "text_decorations": "false"})
+    params = {"q": query, "count": count, "text_decorations": "false"}
+    if country:
+        params["country"] = country
+    params = urlencode(params)
     request = Request(SEARCH_URL + "?" + params, headers={
         "Accept": "application/json", "X-Subscription-Token": api_key,
         "User-Agent": "cpp-inference-web-answer/1.0",
@@ -206,8 +209,13 @@ def main(argv=None):
     parser.add_argument("--engine", help="Path to engine executable (default depends on --engine-mode)")
     parser.add_argument("--engine-mode", choices=["native", "tinyllama"], default="native",
                         help="Use the native tokenizer or the TinyLlama Hugging Face tokenizer")
-    parser.add_argument("--backend", choices=["brave", "mcp"], default="brave")
-    parser.add_argument("--mcp-server", help="Path to web-search-mcp/dist/index.js")
+    parser.add_argument("--backend", choices=["brave", "mcp"], default="mcp")
+    default_mcp_install_dir = Path(os.environ.get("MCP_INSTALL_DIR") or
+                                   Path(__file__).resolve().parents[1] / "build/web-search-mcp")
+    default_mcp_server = os.environ.get("MCP_SERVER_PATH") or str(
+        default_mcp_install_dir / "dist/index.js")
+    parser.add_argument("--mcp-server", default=default_mcp_server,
+                        help="Path to web-search-mcp/dist/index.js (default: start.sh install)")
     parser.add_argument("--count", type=int, default=3, choices=range(1, 6))
     parser.add_argument("--max-tokens", type=int, default=128)
     parser.add_argument("--search-only", action="store_true", help="Print sources without running inference")

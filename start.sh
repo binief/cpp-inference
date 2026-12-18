@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Build, install optional Python dependencies, export TinyLlama once and serve.
+# Install search/runtime dependencies, export TinyLlama once and serve.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 if [[ "${1:-}" == "--help" ]]; then
   cat <<'EOF'
 Usage: ./start.sh
-Starts a local OpenAI-compatible TinyLlama chat endpoint (first run downloads
-and converts the model). Environment overrides: HOST, PORT, MODEL_DIR,
-MODEL_SOURCE, MODEL_CONTEXT, MAX_OUTPUT_TOKENS, OPENAI_API_KEY, OMP_NUM_THREADS,
-PYTHON_BIN, VENV_DIR. See README.md for requirements and API limitations.
+Starts a local OpenAI-compatible TinyLlama chat endpoint. By default it installs
+web-search-mcp and Playwright browsers, then downloads/exports the model on the
+first run. Environment overrides: HOST, PORT, MODEL_DIR, MODEL_SOURCE,
+MODEL_CONTEXT, MAX_OUTPUT_TOKENS, OPENAI_API_KEY, OMP_NUM_THREADS, PYTHON_BIN,
+VENV_DIR, WEB_SEARCH_BACKEND, WEB_SEARCH_COUNT, MCP_SERVER_PATH, MCP_INSTALL_DIR,
+and optional BRAVE_SEARCH_API_KEY/BRAVE_SEARCH_COUNTRY. See README.md.
 EOF
   exit 0
 fi
@@ -26,8 +28,99 @@ MODEL_CONTEXT="${MODEL_CONTEXT:-2048}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
 MAX_OUTPUT_TOKENS="${MAX_OUTPUT_TOKENS:-256}"
+WEB_SEARCH_BACKEND="${WEB_SEARCH_BACKEND:-mcp}"
+WEB_SEARCH_COUNT="${WEB_SEARCH_COUNT:-3}"
+MCP_INSTALL_DIR="${MCP_INSTALL_DIR:-$ROOT/build/web-search-mcp}"
+MCP_SERVER_PATH="${MCP_SERVER_PATH:-}"
+case "$WEB_SEARCH_BACKEND" in
+  mcp|brave|off) ;;
+  *) echo 'WEB_SEARCH_BACKEND must be mcp, brave, or off.' >&2; exit 2 ;;
+esac
+if ! [[ "$WEB_SEARCH_COUNT" =~ ^[1-5]$ ]]; then
+  echo 'WEB_SEARCH_COUNT must be between 1 and 5.' >&2; exit 2
+fi
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 BASE_PY="${PYTHON_BIN:-python3}"
+
+# By default, install the pinned MCP search server and its Playwright browsers
+# locally under build/ (ignored by Git), then use it for every chat request.
+if [[ "$WEB_SEARCH_BACKEND" == mcp ]]; then
+  if ! command -v node >/dev/null 2>&1; then
+    echo 'The default MCP web search requires Node.js 18+; install Node.js or set WEB_SEARCH_BACKEND=brave with a Brave API key.' >&2
+    exit 1
+  fi
+  NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+  if ! [[ "$NODE_MAJOR" =~ ^[0-9]+$ ]] || (( NODE_MAJOR < 18 )); then
+    echo "MCP web search requires Node.js 18+ (found $(node --version))." >&2
+    exit 1
+  fi
+  if [[ -n "$MCP_SERVER_PATH" ]]; then
+    if [[ ! -f "$MCP_SERVER_PATH" ]]; then
+      echo "MCP_SERVER_PATH does not exist: $MCP_SERVER_PATH" >&2
+      exit 1
+    fi
+  else
+    if ! command -v npm >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
+      echo 'Automatic MCP setup requires npm 8+ and git. Install them or provide MCP_SERVER_PATH.' >&2
+      exit 1
+    fi
+    NPM_VERSION="$(npm --version)"
+    NPM_MAJOR="${NPM_VERSION%%.*}"
+    if ! [[ "$NPM_MAJOR" =~ ^[0-9]+$ ]] || (( NPM_MAJOR < 8 )); then
+      echo "MCP web search requires npm 8+ (found $NPM_VERSION)." >&2
+      exit 1
+    fi
+    MCP_SERVER_PATH="$MCP_INSTALL_DIR/dist/index.js"
+    MCP_READY="$MCP_INSTALL_DIR/.cpp-inference-ready"
+    MCP_VERSION_TAG='v0.3.2'
+    MCP_PINNED_COMMIT='e694d8d5da11d1509b9bf0976d380035f648d6f9'
+    MCP_NEEDS_BUILD=0
+    if [[ ! -f "$MCP_READY" || ! -f "$MCP_SERVER_PATH" || ! -d "$MCP_INSTALL_DIR/node_modules" ]]; then
+      MCP_NEEDS_BUILD=1
+      mkdir -p "$(dirname "$MCP_INSTALL_DIR")"
+      if [[ ! -d "$MCP_INSTALL_DIR/.git" ]]; then
+        if [[ -e "$MCP_INSTALL_DIR" ]]; then
+          echo "MCP install path exists but is incomplete: $MCP_INSTALL_DIR. Choose a new MCP_INSTALL_DIR or repair/remove that directory." >&2
+          exit 1
+        fi
+        echo "Installing web-search-mcp $MCP_VERSION_TAG..."
+        git clone --depth 1 --branch "$MCP_VERSION_TAG" \
+          https://github.com/mrkrsl/web-search-mcp.git "$MCP_INSTALL_DIR"
+      fi
+      MCP_ACTUAL_COMMIT="$(git -C "$MCP_INSTALL_DIR" rev-parse HEAD)"
+      if [[ "$MCP_ACTUAL_COMMIT" != "$MCP_PINNED_COMMIT" ]]; then
+        echo "Unexpected web-search-mcp revision $MCP_ACTUAL_COMMIT; expected $MCP_PINNED_COMMIT." >&2
+        exit 1
+      fi
+      if [[ ! -f "$MCP_INSTALL_DIR/package.json" ]]; then
+        echo "web-search-mcp checkout is incomplete: $MCP_INSTALL_DIR" >&2
+        exit 1
+      fi
+      echo 'Installing web-search-mcp npm dependencies...'
+      (cd "$MCP_INSTALL_DIR" && npm install --no-audit --no-fund)
+    fi
+    MCP_ACTUAL_COMMIT="$(git -C "$MCP_INSTALL_DIR" rev-parse HEAD)"
+    if [[ "$MCP_ACTUAL_COMMIT" != "$MCP_PINNED_COMMIT" ]]; then
+      echo "Unexpected web-search-mcp revision $MCP_ACTUAL_COMMIT; expected $MCP_PINNED_COMMIT." >&2
+      exit 1
+    fi
+    if [[ ! -x "$MCP_INSTALL_DIR/node_modules/.bin/playwright" ]]; then
+      echo 'Playwright was not installed with web-search-mcp; check npm output.' >&2
+      exit 1
+    fi
+    echo 'Installing/checking Playwright Chromium and Firefox browsers...'
+    (cd "$MCP_INSTALL_DIR" && ./node_modules/.bin/playwright install chromium firefox)
+    if [[ "$MCP_NEEDS_BUILD" == 1 ]]; then
+      echo 'Building web-search-mcp...'
+      (cd "$MCP_INSTALL_DIR" && npm run build)
+      if [[ ! -f "$MCP_SERVER_PATH" ]]; then
+        echo "web-search-mcp build did not produce $MCP_SERVER_PATH" >&2
+        exit 1
+      fi
+    fi
+    printf '%s\n' "$MCP_PINNED_COMMIT" > "$MCP_READY"
+  fi
+fi
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   # Kaggle/Debian Python installations can omit ensurepip entirely.
   "$BASE_PY" -m venv --system-site-packages --without-pip "$VENV_DIR"
@@ -107,4 +200,6 @@ elif [[ ! -f "$MODEL_DIR/config.json" || ! -f "$MODEL_DIR/weights.bin" || ! -d "
 fi
 echo 'Loading model; first response may take a while...'
 exec "$PY" tools/openai_server.py --model "$MODEL_DIR" --engine "$ROOT/build/cpu_llm_tokens" \
-  --host "$HOST" --port "$PORT" --max-output "$MAX_OUTPUT_TOKENS"
+  --host "$HOST" --port "$PORT" --max-output "$MAX_OUTPUT_TOKENS" \
+  --search-backend "$WEB_SEARCH_BACKEND" --search-count "$WEB_SEARCH_COUNT" \
+  --mcp-server "$MCP_SERVER_PATH"
