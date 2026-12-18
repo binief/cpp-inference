@@ -44,3 +44,11 @@ target_link_libraries(cpu_llm PRIVATE llm_engine)
 
 add_executable(avx2_benchmark src/benchmark.cpp)
 target_link_libraries(avx2_benchmark PRIVATE avx2_kernels)
+
+enable_testing()
+add_executable(kernels_test tests/kernels_test.cpp)
+target_link_libraries(kernels_test PRIVATE avx2_kernels)
+add_test(NAME kernels_test COMMAND kernels_test)
+set_tests_properties(kernels_test PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2")
+add_test(NAME tiny_smoke COMMAND cpu_llm --model ${CMAKE_SOURCE_DIR}/examples/tiny_model --prompt Hello --max-tokens 4 --temp 0)
+set_tests_properties(tiny_smoke PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2")

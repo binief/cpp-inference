@@ -66,7 +66,10 @@ def main():
     ap.add_argument("--model", required=True, help="HF model id or local path")
     ap.add_argument("--out", required=True)
     ap.add_argument("--quant", choices=["f32","q4_0","q8_0"], default="f32")
+    ap.add_argument("--experimental", action="store_true", help="acknowledge that exported HF models are not yet supported correctly")
     args = ap.parse_args()
+    if not args.experimental:
+        ap.error("HF model inference is not yet supported correctly; see README. Use --experimental only for development.")
 
     try:
         import torch

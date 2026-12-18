@@ -59,19 +59,15 @@ void matvec_q4_0(const BlockQ4_0* __restrict__ W,
             // Each byte holds 2 int4 weights: low nibble first
             #pragma unroll 4
             for (int k = 0; k < 4; ++k) {
-                // Load 4 bytes -> 8 int4 values
-                uint32_t packed = ((uint32_t)qs[k*2]) | ((uint32_t)qs[k*2+1] << 8);
-                // Extract nibbles: 8 values in 32-bit int
-                // Low nibbles: bits 0,8,16,24 ; High nibbles: bits 4,12,20,28
-                __m128i lo = _mm_set_epi32(
-                    (packed >> 24) & 0xF, (packed >> 16) & 0xF,
-                    (packed >> 8) & 0xF, packed & 0xF);
-                __m128i hi = _mm_set_epi32(
-                    (packed >> 28) & 0xF, (packed >> 20) & 0xF,
-                    (packed >> 12) & 0xF, (packed >> 4) & 0xF);
-                // Convert int4 (0-15) to float centered at 8: (val - 8)
-                // Use _mm_cvtepi32_ps after widening
-                __m256i w_int = _mm256_set_m128i(hi, lo); // 8 ints
+                // Four bytes contain eight consecutive low/high nibbles.
+                uint32_t packed;
+                __builtin_memcpy(&packed, qs + k * 4, sizeof(packed));
+                __m128i bytes = _mm_cvtsi32_si128(static_cast<int>(packed));
+                __m128i mask = _mm_set1_epi8(0x0f);
+                __m128i lo = _mm_and_si128(bytes, mask);
+                __m128i hi = _mm_and_si128(_mm_srli_epi16(bytes, 4), mask);
+                __m128i interleaved = _mm_unpacklo_epi8(lo, hi);
+                __m256i w_int = _mm256_cvtepu8_epi32(interleaved);
                 __m256 w_f = _mm256_cvtepi32_ps(w_int);
                 w_f = _mm256_sub_ps(w_f, _mm256_set1_ps(8.0f));
                 w_f = _mm256_mul_ps(w_f, vscale);

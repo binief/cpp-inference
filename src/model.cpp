@@ -103,6 +103,8 @@ void Model::forward_token(int token_id, int pos,
         freqs[2*i+1] = std::sin(ang);
     }
 
+    // Reuse the score buffer across heads and layers.
+    std::vector<float> scores(pos + 1);
     for (int l = 0; l < c.n_layer; ++l) {
         const auto& L = layers[l];
         // --- Attention block ---
@@ -142,20 +144,6 @@ void Model::forward_token(int token_id, int pos,
         for (int h = 0; h < c.n_head; ++h) {
             int kv_h = h / n_kv_per_head;
             const float* qh = q_buf + h*c.head_dim;
-            const float* Kh = &kv_k[(size_t)l * kv_stride + (size_t)kv_h * c.head_dim];
-            const float* Vh = &kv_v[(size_t)l * kv_stride + (size_t)kv_h * c.head_dim];
-            // Note: cache layout is [seq, kv_dim] = [seq, n_kv_head*head_dim]
-            // So head h slice at time t is offset t*kv_dim + kv_h*head_dim.
-            // attention_one_head expects contiguous [seq, head_dim] - need strided version.
-            // Implement inline strided attention here:
-            // scores[t] = dot(qh, K[t, kv_h])
-            // To avoid extra alloc, do it directly:
-            // (We call a small local loop instead of attention_one_head for strided layout.)
-            // --- strided attention ---
-            // Allocate scores
-            // Use static thread_local buffer
-            // For simplicity allocate vector (seq_len small in decode)
-            std::vector<float> scores(seq_len);
             for (int t = 0; t < seq_len; ++t) {
                 const float* kt = &kv_k[(size_t)l * kv_stride + (size_t)t * kv_dim + (size_t)kv_h * c.head_dim];
                 scores[t] = avx2::dot(qh, kt, c.head_dim) * scale;
@@ -168,7 +156,6 @@ void Model::forward_token(int token_id, int pos,
                 float w = scores[t];
                 for (int d = 0; d < c.head_dim; ++d) out_h[d] += w * vt[d];
             }
-            (void)Kh; (void)Vh;
         }
         // Output projection + residual
         // Reuse h_buf as temp for wo output? Need separate: use gate_buf as temp (size ffn_dim >= n_embd? not guaranteed)

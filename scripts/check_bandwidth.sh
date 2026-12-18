@@ -11,18 +11,5 @@ echo "=== Steal time (hypervisor overhead) ==="
 grep -m1 "^cpu " /proc/stat
 echo "If steal % > 5%, your vCPUs are throttled - expect lower tok/s"
 echo ""
-echo "=== Memory bandwidth quick test (STREAM-like) ==="
-# Simple bandwidth test using dd + python if available
-python3 -c "
-import time
-n = 200_000_000
-a = bytearray(n)
-t0 = time.time()
-for i in range(0, n, 4096):
-    a[i] = 1
-t1 = time.time()
-print(f'Touched {n/1e9:.2f} GB in {t1-t0:.2f}s = {n/(t1-t0)/1e9:.2f} GB/s (rough)')
-" 2>/dev/null || echo "python3 not available, install stream benchmark manually"
-echo ""
-echo "=== Recommended next step ==="
-echo "Run: ./scripts/build_llama.sh then llama-bench with a 3B Q4 model"
+echo "Inspect CPU flags and available RAM above. For actual memory bandwidth,"
+echo "use a dedicated benchmark such as STREAM; page touching is not a bandwidth test."
