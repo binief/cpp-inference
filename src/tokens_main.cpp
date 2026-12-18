@@ -1,6 +1,7 @@
 #include "engine.h"
 #include <chrono>
 #include <iomanip>
+#include <sstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -11,17 +12,60 @@ int main(int argc, char** argv) {
     try {
         std::string dir;
         int max_tokens = 128;
-        bool logits = false;
+        bool logits = false, server = false;
         for (int i = 1; i < argc; ++i) {
             std::string arg(argv[i]);
             if (arg == "--model" && i + 1 < argc) dir = argv[++i];
             else if (arg == "--max-tokens" && i + 1 < argc) max_tokens = std::stoi(argv[++i]);
             else if (arg == "--logits") logits = true;
+            else if (arg == "--server") server = true;
             else throw std::runtime_error("usage: cpu_llm_tokens --model DIR [--max-tokens N] [--logits]");
         }
         if (dir.empty() || max_tokens < 0) throw std::runtime_error("invalid model path or max-tokens");
         Engine engine;
         engine.load(dir, false);
+        if (server) {
+            if (logits) throw std::runtime_error("--server cannot be combined with --logits");
+            std::cout << "READY" << std::endl;
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                try {
+                    std::istringstream input(line);
+                    int limit, token;
+                    if (!(input >> limit) || limit < 1 || limit > engine.model.cfg.max_seq_len)
+                        throw std::runtime_error("invalid max tokens");
+                    std::vector<int> prompt;
+                    while (input >> token) {
+                        if (token < 0 || token >= engine.model.cfg.vocab_size)
+                            throw std::runtime_error("invalid token id");
+                        prompt.push_back(token);
+                        if (prompt.size() > static_cast<size_t>(engine.model.cfg.max_seq_len))
+                            throw std::runtime_error("prompt exceeds context");
+                    }
+                    if (!input.eof() || prompt.empty() || prompt.size() + static_cast<size_t>(limit) > static_cast<size_t>(engine.model.cfg.max_seq_len))
+                        throw std::runtime_error("invalid prompt or context length");
+                    engine.reset();
+                    engine.prefill(prompt);
+                    SamplerConfig cfg;
+                    cfg.greedy = true;
+                    Sampler sampler(cfg);
+                    std::vector<int> generated;
+                    bool stopped = false;
+                    for (int i = 0; i < limit; ++i) {
+                        int next = engine.generate_one(sampler);
+                        if (next < 0) { stopped = true; break; }
+                        generated.push_back(next);
+                    }
+                    std::cout << (stopped ? "stop" : "length");
+                    for (int next : generated) std::cout << ' ' << next;
+                    std::cout << std::endl;
+                } catch (const std::exception& e) {
+                    std::cerr << "Worker request error: " << e.what() << '\n';
+                    std::cout << "error" << std::endl;
+                }
+            }
+            return 0;
+        }
         std::vector<int> ids;
         int id;
         while (std::cin >> id) {

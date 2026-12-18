@@ -208,3 +208,73 @@ end-to-end test of the actual TinyLlama checkpoint:
 ```bash
 python3 -m unittest discover -s tests -p 'test_tinyllama.py' -v
 ```
+
+## One-command OpenAI-compatible endpoint
+
+On a **Linux x86-64 CPU with AVX2 and FMA**, Python 3 with `venv`/pip, g++
+(with OpenMP), internet access, and adequate RAM/disk:
+
+```bash
+git clone https://github.com/binief/cpp-inference.git
+cd cpp-inference
+./start.sh
+```
+
+The script creates a local virtual environment, installs missing Python
+packages, builds the C++ worker, downloads and exports TinyLlama on the first
+run, then serves `http://127.0.0.1:8000/v1`. Later runs reuse the export. The
+first run may take a long time and downloads several GB; plan for the source
+checkpoint, approximately 4.4 GB of FP32 exported weights, Python dependencies,
+and additional working RAM. Kaggle internet must be enabled. This path remains
+experimental: the actual TinyLlama checkpoint has not yet been verified here.
+The supported platform is not literally every environment (e.g. ARM, Windows,
+and machines without AVX2/FMA are not supported).
+
+In another terminal, or another notebook cell if the server was launched as a
+background subprocess, test it with:
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \\
+  -H 'Content-Type: application/json' \\
+  -d '{"model":"tinyllama","messages":[{"role":"user","content":"Hello!"}],"max_tokens":64,"temperature":0}'
+```
+
+For a Kaggle notebook where you want to keep using other cells, launch the script
+with `subprocess.Popen(["./start.sh"])` from the repository directory and stop
+that process when finished. The endpoint is local to the notebook; accessing it
+from outside requires networking provided and secured by the environment.
+
+### Endpoint behavior and security
+
+- Implements `GET /v1/models`, `GET /health`, and non-streaming
+  `POST /v1/chat/completions` for the model ID `tinyllama` with text-only
+  `system`, `user`, and `assistant` messages. The model stays loaded; requests
+  are processed one at a time. The endpoint does **not** automatically search
+  the web.
+- Only greedy decoding (`temperature: 0`, `top_p: 1`, `n: 1`) is supported;
+  omitted temperature defaults to greedy. Streaming, tools, images, and other
+  unsupported parameters return an error rather than being silently ignored.
+- Default maximum output is 256 tokens, with the prompt and requested output
+  together limited by the exported context window. TinyLlama quality and speed
+  are not guaranteed, and the previous random-model tests aren't a validation
+  of the actual checkpoint.
+- The server binds to localhost by default and has **no API key** unless
+  `OPENAI_API_KEY` is set. To allow access from another host, set `HOST=0.0.0.0`
+  and a strong `OPENAI_API_KEY`; clients must then send `Authorization: Bearer
+  <key>`. This simple server has no TLS, rate limiting, or production hardening;
+  use a trusted network or a secured reverse proxy, and don't expose it publicly
+  as-is. Kaggle may restrict inbound access regardless of bind address.
+- Optional environment settings: `PORT` (default 8000), `HOST`, `MODEL_DIR`,
+  `MODEL_SOURCE`, `MODEL_CONTEXT` (first export only), `MAX_OUTPUT_TOKENS`,
+  `OMP_NUM_THREADS`, `PYTHON_BIN`, `VENV_DIR`, and `BUILD_JOBS`. For example,
+  `PORT=8080 OMP_NUM_THREADS=3 ./start.sh`. Changing `MODEL_CONTEXT` does not
+  modify an existing export; choose a new `MODEL_DIR` to re-export.
+
+Run the offline server tests with:
+
+```bash
+python3 -m unittest discover -s tests -p 'test_openai_server.py' -v
+```
+
+They use a tiny random fixture and do not download or validate the real
+pretrained checkpoint.

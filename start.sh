@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Build, install optional Python dependencies, export TinyLlama once and serve.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT"
+if [[ "${1:-}" == "--help" ]]; then
+  cat <<'EOF'
+Usage: ./start.sh
+Starts a local OpenAI-compatible TinyLlama chat endpoint (first run downloads
+and converts the model). Environment overrides: HOST, PORT, MODEL_DIR,
+MODEL_SOURCE, MODEL_CONTEXT, MAX_OUTPUT_TOKENS, OPENAI_API_KEY, OMP_NUM_THREADS,
+PYTHON_BIN, VENV_DIR. See README.md for requirements and API limitations.
+EOF
+  exit 0
+fi
+if [[ $# -ne 0 ]]; then echo 'Unknown argument; use --help' >&2; exit 2; fi
+command -v "${PYTHON_BIN:-python3}" >/dev/null || { echo 'Python 3 is required.' >&2; exit 1; }
+command -v g++ >/dev/null || { echo 'A C++17 compiler (g++) is required.' >&2; exit 1; }
+if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]] || ! grep -qm1 -w avx2 /proc/cpuinfo || ! grep -qm1 -w fma /proc/cpuinfo; then
+  echo 'This build requires Linux x86_64 with AVX2 and FMA.' >&2; exit 1
+fi
+VENV_DIR="${VENV_DIR:-$ROOT/.venv}"
+MODEL_DIR="${MODEL_DIR:-$ROOT/models/tinyllama-f32}"
+MODEL_SOURCE="${MODEL_SOURCE:-TinyLlama/TinyLlama-1.1B-Chat-v1.0}"
+MODEL_CONTEXT="${MODEL_CONTEXT:-2048}"
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-8000}"
+MAX_OUTPUT_TOKENS="${MAX_OUTPUT_TOKENS:-256}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+  "${PYTHON_BIN:-python3}" -m venv --system-site-packages "$VENV_DIR"
+fi
+PY="$VENV_DIR/bin/python"
+echo 'Checking Python dependencies...'
+if ! "$PY" -c 'import numpy, torch, transformers, sentencepiece; assert transformers.__version__ == "4.44.2" and int(numpy.__version__.split(".")[0]) < 2' >/dev/null 2>&1; then
+  echo 'Installing PyTorch, Transformers and tokenizer dependencies (may take several minutes)...'
+  "$PY" -m pip install 'numpy<2' torch 'transformers==4.44.2' sentencepiece
+fi
+mkdir -p build
+if command -v cmake >/dev/null 2>&1; then
+  cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+  cmake --build build --target cpu_llm_tokens -j "${BUILD_JOBS:-4}"
+else
+  echo 'CMake not found; building with g++ directly.'
+  g++ -std=c++17 -O3 -march=native -mavx2 -mfma -fopenmp -Iinclude \
+    src/tokens_main.cpp src/engine.cpp src/model.cpp src/tokenizer.cpp src/sampler.cpp src/avx2_kernels.cpp \
+    -o build/cpu_llm_tokens
+fi
+if [[ ! -e "$MODEL_DIR" ]]; then
+  echo 'Downloading and exporting TinyLlama (requires internet, RAM and disk space)...'
+  "$PY" tools/export_tinyllama.py --model "$MODEL_SOURCE" --out "$MODEL_DIR" --context "$MODEL_CONTEXT"
+elif [[ ! -f "$MODEL_DIR/config.json" || ! -f "$MODEL_DIR/weights.bin" || ! -d "$MODEL_DIR/tokenizer" ]]; then
+  echo "Model directory is incomplete: $MODEL_DIR. Choose a new MODEL_DIR or repair it." >&2; exit 1
+fi
+echo 'Loading model; first response may take a while...'
+exec "$PY" tools/openai_server.py --model "$MODEL_DIR" --engine "$ROOT/build/cpu_llm_tokens" \
+  --host "$HOST" --port "$PORT" --max-output "$MAX_OUTPUT_TOKENS"
