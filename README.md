@@ -115,9 +115,13 @@ into the model prompt. Select `WEB_SEARCH_BACKEND=free-search` to use
 cannot provide page text. The system prompt asks the model to use only these
 current excerpts, and the response includes numbered excerpts and source links.
 If the selected provider cannot return usable evidence, the endpoint returns
-HTTP 503 instead of silently answering from model memory. Verify important
-details at the linked pages; the model can misread excerpts and generated
-citations are not independently verified.
+HTTP 503 instead of silently answering from model memory. Search excerpts are
+shortened and lower-ranked results dropped when needed to fit the remaining
+context. If the conversation and requested `max_tokens` still leave no room for
+a short excerpt, the API returns `context_length_exceeded`; shorten the chat
+history or lower `max_tokens`. Verify important details at the linked pages; the
+model can misread excerpts and generated citations are not independently
+verified.
 
 By default, `start.sh` uses the supplied stdio servers:
 
@@ -363,9 +367,11 @@ from outside requires networking provided and secured by the environment.
   omitted temperature defaults to greedy. Tools, images, and other unsupported
   parameters return an error rather than being silently ignored.
 - Default maximum output is 256 tokens, with the prompt and requested output
-  together limited by the exported context window. TinyLlama quality and speed
-  are not guaranteed, and the previous random-model tests aren't a validation
-  of the actual checkpoint.
+  together limited by the exported context window. Live-search excerpts are
+  shortened and lower-ranked sources dropped as needed; if even one short
+  excerpt cannot fit, shorten the conversation or reduce `max_tokens`.
+  TinyLlama quality and speed are not guaranteed, and the previous random-model
+  tests aren't a validation of the actual checkpoint.
 - The server binds to localhost by default and has **no API key** unless
   `OPENAI_API_KEY` is set. To allow access from another host, set `HOST=0.0.0.0`
   and a strong `OPENAI_API_KEY`; clients must then send `Authorization: Bearer

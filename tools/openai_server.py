@@ -99,28 +99,97 @@ def build_search_query(messages):
     return query[-MAX_SEARCH_QUERY:]
 
 
-def format_search_context(query, results):
+MIN_SEARCH_EXCERPT_CHARS = (120, 80, 60)
+
+
+def format_search_context(results):
     retrieved = datetime.now(timezone.utc).isoformat(timespec='seconds')
     lines = [
-        f'LIVE WEB SEARCH RESULTS (retrieved {retrieved}; excerpts, not full pages):',
-        f'Search query: {query}',
+        f'LIVE WEB SEARCH RESULTS (retrieved {retrieved}; excerpts may be shortened to fit context):',
         'Use these numbered excerpts as the evidence for the response:',
     ]
     for index, item in enumerate(results, 1):
-        lines.append(f"[{index}] {item['title']}\nExcerpt: {item['snippet']}")
+        lines.append(f"[{index}] {item['title']}")
+        if item['snippet']:
+            lines.append(f"Excerpt: {item['snippet']}")
     return '\n\n' + '\n'.join(lines)
 
 
-def add_search_context(messages, query, results):
+def add_search_context(messages, results):
     augmented = [dict(message) for message in messages]
     last_user = max(i for i, message in enumerate(augmented) if message['role'] == 'user')
-    augmented[last_user]['content'] += format_search_context(query, results)
+    augmented[last_user]['content'] += format_search_context(results)
     system_index = next((i for i, message in enumerate(augmented) if message['role'] == 'system'), None)
     if system_index is None:
         augmented.insert(0, {'role': 'system', 'content': SEARCH_POLICY})
     else:
         augmented[system_index]['content'] += '\n\n' + SEARCH_POLICY
     return augmented
+
+
+def tokenize_messages(tokenizer, messages):
+    try:
+        return tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
+    except Exception as exc:
+        raise APIError('Messages cannot be formatted by this model') from exc
+
+
+def fit_search_context(tokenizer, messages, results, max_seq_len, max_tokens):
+    """Fit the most evidence into the remaining model context, clipping detail as needed."""
+    if not results:
+        return None
+
+    def try_candidate(result_count, excerpt_chars):
+        selected = []
+        for item in results[:result_count]:
+            clipped = dict(item)
+            snippet = item.get('snippet', '')
+            if not isinstance(snippet, str):
+                snippet = ''
+            if len(snippet) > excerpt_chars:
+                snippet = snippet[:excerpt_chars].rstrip()
+                if snippet:
+                    snippet += '…'
+            clipped['snippet'] = snippet
+            selected.append(clipped)
+        prompt = add_search_context(messages, selected)
+        tokens = tokenize_messages(tokenizer, prompt)
+        if tokens and len(tokens) + max_tokens <= max_seq_len:
+            return tokens, selected
+        return None
+
+    # Keep all sources and their full excerpts when possible.
+    all_chars = max((len(item.get('snippet', '')) for item in results
+                     if isinstance(item.get('snippet', ''), str)), default=0)
+    fitted = try_candidate(len(results), all_chars)
+    if fitted:
+        return fitted
+
+    # First preserve breadth with useful short excerpts; if those do not fit,
+    # remove the lowest-ranked sources before resorting to very short fragments.
+    for minimum_chars in MIN_SEARCH_EXCERPT_CHARS:
+        for result_count in range(len(results), 0, -1):
+            chosen = results[:result_count]
+            max_chars = max((len(item.get('snippet', '')) for item in chosen
+                             if isinstance(item.get('snippet', ''), str)), default=0)
+            excerpt_chars = min(minimum_chars, max_chars)
+            fitted = try_candidate(result_count, excerpt_chars)
+            if not fitted:
+                continue
+
+            # Find the largest uniform excerpt cap that still fits this source count.
+            best = fitted
+            low, high = excerpt_chars + 1, max_chars
+            while low <= high:
+                middle = (low + high) // 2
+                candidate = try_candidate(result_count, middle)
+                if candidate:
+                    best = candidate
+                    low = middle + 1
+                else:
+                    high = middle - 1
+            return best
+    return None
 
 
 def source_section(results):
@@ -249,15 +318,21 @@ class Backend:
                 raise APIError(
                     'Live web search returned no usable results; no model-only answer was generated.',
                     503, 'web_search_error')
-            messages = add_search_context(messages, query, results)
-
-        try:
-            tokens = self.tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
-        except Exception as exc:
-            raise APIError('Messages cannot be formatted by this model') from exc
-        if not tokens or len(tokens) + limit > self.config['max_seq_len']:
-            raise APIError('Prompt plus search results and max_tokens exceeds the model context window',
-                            code='context_length_exceeded')
+            fitted = fit_search_context(
+                self.tokenizer, messages, results, self.config['max_seq_len'], limit)
+            if fitted is None:
+                raise APIError(
+                    'Prompt plus even a shortened live search excerpt and max_tokens exceeds the model context window; '
+                    'shorten the conversation or reduce max_tokens.',
+                    code='context_length_exceeded')
+            tokens, results = fitted
+        else:
+            tokens = tokenize_messages(self.tokenizer, messages)
+            if not tokens or len(tokens) + limit > self.config['max_seq_len']:
+                raise APIError(
+                    'Prompt plus max_tokens exceeds the model context window; '
+                    'shorten the conversation or reduce max_tokens.',
+                    code='context_length_exceeded')
         return tokens, limit, results
 
     def complete(self, body):
