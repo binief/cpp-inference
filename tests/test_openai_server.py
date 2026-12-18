@@ -1,4 +1,4 @@
-import contextlib
+from contextlib import ExitStack
 import importlib.util
 import json
 import os
@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from http.client import HTTPConnection
 from http.server import HTTPServer
 
@@ -22,7 +23,7 @@ class FakeTokenizer:
         assert tokenize and add_generation_prompt
         return [1, 4, 5, 6]
 
-    def decode(self, tokens, skip_special_tokens):
+    def decode(self, tokens, skip_special_tokens, clean_up_tokenization_spaces=False):
         assert skip_special_tokens
         return ' '.join(map(str, tokens))
 
@@ -84,6 +85,97 @@ class OpenAITest(unittest.TestCase):
         self.assertEqual(result['usage'], second['usage'])
         self.assertIsNone(self.backend.process.poll())
 
+    def test_stream_matches_nonstream_and_reports_usage(self):
+        body = {'model': 'tinyllama', 'messages': [{'role': 'user', 'content': 'hello'}], 'max_tokens': 5}
+        status, complete = self.request('POST', '/v1/chat/completions', body)
+        self.assertEqual(status, 200)
+        conn = HTTPConnection('127.0.0.1', self.http.server_port, timeout=10)
+        payload = dict(body, stream=True, stream_options={'include_usage': True})
+        conn.request('POST', '/v1/chat/completions', json.dumps(payload),
+                     {'Authorization': 'Bearer test-key', 'Content-Type': 'application/json'})
+        response = conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertTrue(response.getheader('Content-Type').startswith('text/event-stream'))
+        events = [line[6:] for line in response.read().decode().splitlines() if line.startswith('data: ')]
+        conn.close()
+        self.assertEqual(events[-1], '[DONE]')
+        chunks = [json.loads(item) for item in events[:-1]]
+        self.assertTrue(all(c['object'] == 'chat.completion.chunk' for c in chunks))
+        self.assertEqual(len({c['id'] for c in chunks}), 1)
+        self.assertEqual(chunks[0]['choices'][0]['delta']['role'], 'assistant')
+        text = ''.join(c['choices'][0]['delta'].get('content', '') for c in chunks if c['choices'])
+        self.assertEqual(text, complete['choices'][0]['message']['content'])
+        self.assertEqual(chunks[-2]['choices'][0]['finish_reason'], complete['choices'][0]['finish_reason'])
+        self.assertEqual(chunks[-1]['choices'], [])
+        self.assertEqual(chunks[-1]['usage'], complete['usage'])
+        # A subsequent request must not read leftovers from the previous stream.
+        self.assertEqual(self.request('POST', '/v1/chat/completions', body)[1]['choices'], complete['choices'])
+
+    def test_stream_flushes_text_before_generation_finishes(self):
+        waiting = threading.Event()
+        continue_generation = threading.Event()
+
+        def delayed_events(_limit):
+            yield ('token', 1)
+            yield ('token', 4)
+            waiting.set()
+            continue_generation.wait(timeout=5)
+            yield ('done', 'length')
+
+        body = {'model': 'tinyllama', 'messages': [{'role': 'user', 'content': 'hello'}],
+                'max_tokens': 2, 'stream': True}
+        conn = HTTPConnection('127.0.0.1', self.http.server_port, timeout=10)
+        try:
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(self.backend, 'prepare', return_value=([1, 4], 2)))
+                stack.enter_context(patch.object(self.backend, 'start_stream'))
+                stack.enter_context(patch.object(self.backend, 'stream_events', side_effect=delayed_events))
+                conn.request('POST', '/v1/chat/completions', json.dumps(body),
+                             {'Authorization': 'Bearer test-key', 'Content-Type': 'application/json'})
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertTrue(response.getheader('Content-Type').startswith('text/event-stream'))
+
+                def read_event():
+                    line = response.readline()
+                    self.assertTrue(line.startswith(b'data: '), line)
+                    self.assertIn(response.readline(), (b'\n', b'\r\n'))
+                    return json.loads(line[6:])
+
+                self.assertEqual(read_event()['choices'][0]['delta']['role'], 'assistant')
+                content = read_event()
+                self.assertEqual(content['choices'][0]['delta']['content'], '1')
+                self.assertTrue(waiting.wait(timeout=1))
+                # The generator is paused before its done event, yet text has
+                # already reached the client as a flushed SSE chunk.
+                continue_generation.set()
+                remaining = response.read().decode('utf-8')
+                self.assertIn('data: [DONE]', remaining)
+        finally:
+            continue_generation.set()
+            conn.close()
+
+    def test_stream_invalid_requests_fail_before_sse(self):
+        body = {'model': 'tinyllama', 'messages': [{'role': 'user', 'content': 'hello'}],
+                'stream': True, 'stream_options': {'include_usage': 'yes'}}
+        status, data = self.request('POST', '/v1/chat/completions', body)
+        self.assertEqual(status, 400)
+        self.assertIn('error', data)
+        body['stream'] = False
+        body['stream_options'] = {'include_usage': True}
+        self.assertEqual(self.request('POST', '/v1/chat/completions', body)[0], 400)
+
+    def test_stream_decoder_buffers_incomplete_utf8(self):
+        class Tokenizer:
+            def decode(self, ids, **kwargs):
+                return {(): '', (1,): 'Hi ', (1, 2): 'Hi \ufffd', (1, 2, 3): 'Hi é',
+                        (1, 2, 3, 4): 'Hi é world'}[tuple(ids)]
+        decoder = app.StreamDecoder(Tokenizer())
+        pieces = [decoder.push(i) for i in (1, 2, 3, 4)]
+        pieces.append(decoder.push(final=True))
+        self.assertEqual(''.join(pieces), 'Hi é world')
+        self.assertNotIn('\ufffd', ''.join(pieces))
+
     def test_models_and_auth(self):
         self.assertEqual(self.request('GET', '/v1/models', key=None)[0], 401)
         status, data = self.request('GET', '/v1/models')
@@ -94,7 +186,7 @@ class OpenAITest(unittest.TestCase):
 
     def test_bad_requests(self):
         base = {'model': 'tinyllama', 'messages': [{'role': 'user', 'content': 'hello'}]}
-        for extra in ({'stream': True}, {'temperature': 0.5}, {'n': 2}, {'top_p': 0.9},
+        for extra in ({'stream': 'true'}, {'temperature': 0.5}, {'n': 2}, {'top_p': 0.9},
                       {'max_tokens': 11}, {'tools': []}, {'messages': [{'role': 'tool', 'content': 'x'}]},
                       {'model': 'other'}, {'messages': [{'role': 'user', 'content': ['image']}]}):
             with self.subTest(extra=extra):
