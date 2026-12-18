@@ -278,3 +278,13 @@ python3 -m unittest discover -s tests -p 'test_openai_server.py' -v
 
 They use a tiny random fixture and do not download or validate the real
 pretrained checkpoint.
+
+### Kaggle Python startup warning
+
+Some Kaggle images have a `sitecustomize` hook that imports `wrapt`. If it is
+missing, Python may print `Error in sitecustomize: No module named 'wrapt'`.
+That message is often non-fatal, but the startup script now checks for and
+installs `wrapt` before installing the other dependencies. The first pip command
+may still print the warning before the package is installed. If installation
+fails, check the **full pip output** and confirm that Kaggle internet is enabled;
+rerun `./start.sh` after resolving the error. An existing `.venv` is reused.
