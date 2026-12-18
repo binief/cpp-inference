@@ -288,3 +288,21 @@ installs `wrapt` before installing the other dependencies. The first pip command
 may still print the warning before the package is installed. If installation
 fails, check the **full pip output** and confirm that Kaggle internet is enabled;
 rerun `./start.sh` after resolving the error. An existing `.venv` is reused.
+
+
+### Python without ensurepip
+
+Some Kaggle images ship Python without `ensurepip`. Startup creates new virtual
+environments without pip, then uses a visible base `pip` (or `pip3` supporting
+`--python`) to install pip into the virtual environment if needed. It also
+checks an existing environment left by an earlier failed start. This requires
+internet access if pip is not already available in the environment. If neither
+`ensurepip` nor a working base pip is available, install a Python/pip package
+provided by your environment, or select another Python using `PYTHON_BIN`.
+
+Python 3.13 uses Transformers 4.49 and NumPy 2 because the older pinned versions
+lack Python 3.13 wheels. Python 3.13/Kaggle has not yet been tested end to end.
+If changing Python versions, use a fresh `VENV_DIR` to avoid reusing an existing
+virtual environment tied to the previous interpreter. In a notebook, check
+`sys.executable` to find the notebook's Python, which may differ from
+`/usr/bin/python3`.
