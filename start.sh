@@ -27,10 +27,46 @@ HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
 MAX_OUTPUT_TOKENS="${MAX_OUTPUT_TOKENS:-256}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
+BASE_PY="${PYTHON_BIN:-python3}"
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-  "${PYTHON_BIN:-python3}" -m venv --system-site-packages "$VENV_DIR"
+  # Kaggle/Debian Python installations can omit ensurepip entirely.
+  "$BASE_PY" -m venv --system-site-packages --without-pip "$VENV_DIR"
 fi
 PY="$VENV_DIR/bin/python"
+# Also repairs an existing virtual environment left behind by a failed venv run.
+if ! "$PY" -m pip --version >/dev/null 2>&1; then
+  if "$PY" -m ensurepip --version >/dev/null 2>&1; then
+    echo 'Bootstrapping pip using ensurepip...'
+    "$PY" -m ensurepip --upgrade --default-pip
+  elif "$BASE_PY" -m pip --version >/dev/null 2>&1; then
+    echo 'Bootstrapping pip using the base Python pip...'
+    if ! "$BASE_PY" -m pip --python "$PY" install pip; then
+      echo 'Could not install pip in the virtual environment; check pip output and internet access.' >&2
+      exit 1
+    fi
+  elif command -v pip3 >/dev/null 2>&1; then
+    echo 'Bootstrapping pip using pip3...'
+    if ! pip3 --python "$PY" install pip; then
+      echo 'pip3 could not bootstrap the virtual environment. It must support --python; check the output above.' >&2
+      exit 1
+    fi
+  else
+    echo 'Python has neither ensurepip nor pip. Install python3-pip (or select a Python with pip using PYTHON_BIN) and rerun ./start.sh.' >&2
+    exit 1
+  fi
+  if ! "$PY" -m pip --version >/dev/null 2>&1; then
+    echo 'pip is still unavailable in the virtual environment; check the error above.' >&2
+    exit 1
+  fi
+fi
+# Transformers 4.44 / NumPy 1.x lack Python 3.13 wheels. Keep the
+# previously tested versions on older Python and select compatible wheels on 3.13.
+PY_VERSION="$("$PY" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+case "$PY_VERSION" in
+  3.9|3.10|3.11|3.12) TRANSFORMERS_VERSION=4.44.2; NUMPY_SPEC='numpy<2'; NUMPY_MAJOR=1 ;;
+  3.13) TRANSFORMERS_VERSION=4.49.0; NUMPY_SPEC='numpy>=2,<3'; NUMPY_MAJOR=2 ;;
+  *) echo "Unsupported Python $PY_VERSION; use Python 3.9 through 3.13." >&2; exit 1 ;;
+esac
 # Kaggle's inherited sitecustomize may import wrapt on Python startup. Its
 # absence usually prints a non-fatal warning, but can break notebook hooks.
 # Install it separately first so subsequent pip and Python invocations can load it.
@@ -42,10 +78,13 @@ if ! "$PY" -c 'import wrapt' >/dev/null 2>&1; then
   fi
 fi
 echo 'Checking Python dependencies...'
-if ! "$PY" -c 'import numpy, torch, transformers, sentencepiece; assert transformers.__version__ == "4.44.2" and int(numpy.__version__.split(".")[0]) < 2' >/dev/null 2>&1; then
-  echo 'Installing PyTorch, Transformers and tokenizer dependencies (may take several minutes)...'
-  "$PY" -m pip install 'numpy<2' torch 'transformers==4.44.2' sentencepiece
-  if ! "$PY" -c 'import numpy, torch, transformers, sentencepiece; assert transformers.__version__ == "4.44.2" and int(numpy.__version__.split(".")[0]) < 2'; then
+check_dependencies() {
+  "$PY" -c 'import sys, numpy, torch, transformers, sentencepiece; assert transformers.__version__ == sys.argv[1] and int(numpy.__version__.split(".")[0]) == int(sys.argv[2])' "$TRANSFORMERS_VERSION" "$NUMPY_MAJOR"
+}
+if ! check_dependencies >/dev/null 2>&1; then
+  echo "Installing PyTorch, Transformers $TRANSFORMERS_VERSION and tokenizer dependencies (may take several minutes)..."
+  "$PY" -m pip install "$NUMPY_SPEC" torch "transformers==$TRANSFORMERS_VERSION" sentencepiece
+  if ! check_dependencies; then
     echo 'Python dependencies are still unavailable after installation; check the error above.' >&2
     exit 1
   fi
