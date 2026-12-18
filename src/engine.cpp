@@ -23,8 +23,7 @@ void Engine::load(const std::string& model_dir) {
 
 void Engine::reset() {
     pos = 0;
-    std::fill(kv_k.begin(), kv_k.end(), 0.0f);
-    std::fill(kv_v.begin(), kv_v.end(), 0.0f);
+    // Entries before pos are overwritten before they are read.
 }
 
 void Engine::prefill(const std::vector<int>& prompt_ids) {

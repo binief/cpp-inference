@@ -22,7 +22,12 @@ struct ModelConfig {
     bool add_bos = true;
 
     void validate() const {
-        if (n_embd != n_head * head_dim)
+        if (vocab_size <= 0 || n_embd <= 0 || n_layer <= 0 || n_head <= 0 ||
+            n_kv_head <= 0 || head_dim <= 0 || ffn_dim <= 0 || max_seq_len <= 0)
+            throw std::runtime_error("invalid config dims");
+        if (head_dim % 2 != 0 || rope_theta <= 0 || rms_eps <= 0)
+            throw std::runtime_error("invalid RoPE or RMSNorm configuration");
+        if (n_embd != static_cast<long long>(n_head) * head_dim)
             throw std::runtime_error("n_embd must == n_head * head_dim");
         if (n_head % n_kv_head != 0)
             throw std::runtime_error("n_head must be divisible by n_kv_head");
