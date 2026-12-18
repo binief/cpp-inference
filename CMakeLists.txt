@@ -52,3 +52,11 @@ add_test(NAME kernels_test COMMAND kernels_test)
 set_tests_properties(kernels_test PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2")
 add_test(NAME tiny_smoke COMMAND cpu_llm --model ${CMAKE_SOURCE_DIR}/examples/tiny_model --prompt Hello --max-tokens 4 --temp 0)
 set_tests_properties(tiny_smoke PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2")
+
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME web_answer_tests COMMAND ${Python3_EXECUTABLE} -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_web_answer.py)
+endif()
+
+add_executable(cpu_llm_tokens src/tokens_main.cpp)
+target_link_libraries(cpu_llm_tokens PRIVATE llm_engine)

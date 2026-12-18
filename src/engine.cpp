@@ -1,11 +1,11 @@
 #include "engine.h"
 #include <stdexcept>
 
-void Engine::load(const std::string& model_dir) {
+void Engine::load(const std::string& model_dir, bool load_tokenizer) {
     std::string base = model_dir;
     if (!base.empty() && base.back()=='/') base.pop_back();
     model.load(base);
-    tokenizer.load(base + "/vocab.json");
+    if (load_tokenizer) tokenizer.load(base + "/vocab.json");
     int kv_dim = model.cfg.n_kv_head * model.cfg.head_dim;
     size_t kv_size = (size_t)model.cfg.n_layer * model.cfg.max_seq_len * kv_dim;
     kv_k.assign(kv_size, 0.0f);
