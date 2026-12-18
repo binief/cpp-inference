@@ -108,6 +108,15 @@ if [[ "$WEB_SEARCH_BACKEND" == mcp ]]; then
       echo 'Playwright was not installed with web-search-mcp; check npm output.' >&2
       exit 1
     fi
+    MCP_PLAYWRIGHT_DEPS_READY="$MCP_INSTALL_DIR/.cpp-inference-playwright-deps-ready"
+    if [[ ! -f "$MCP_PLAYWRIGHT_DEPS_READY" ]]; then
+      echo 'Installing Playwright Linux system dependencies (requires apt/root)...'
+      if ! (cd "$MCP_INSTALL_DIR" && ./node_modules/.bin/playwright install-deps chromium firefox); then
+        echo 'Could not install Playwright Linux dependencies. Run start.sh as root or install the missing libraries reported above.' >&2
+        exit 1
+      fi
+      printf '%s\n' "$MCP_PINNED_COMMIT" > "$MCP_PLAYWRIGHT_DEPS_READY"
+    fi
     echo 'Installing/checking Playwright Chromium and Firefox browsers...'
     (cd "$MCP_INSTALL_DIR" && ./node_modules/.bin/playwright install chromium firefox)
     if [[ "$MCP_NEEDS_BUILD" == 1 ]]; then

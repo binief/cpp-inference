@@ -96,12 +96,15 @@ pages.
 
 By default, `start.sh` installs and uses the `web-search-mcp` server (pinned to
 release `v0.3.2`) automatically. It clones the server into the ignored
-`build/web-search-mcp` directory, installs npm dependencies, builds it, and
-installs Playwright Chromium and Firefox. This requires Node.js 18+, npm 8+,
-Git, and internet access; no Brave API key is required. Later starts reuse the
-installation and ensure the browsers are present. Set `MCP_INSTALL_DIR` to change
-the install location, or set `MCP_SERVER_PATH` to an already-built
-`dist/index.js` to use an existing MCP server instead of installing one.
+`build/web-search-mcp` directory, installs npm dependencies, installs the Linux
+system packages Playwright needs, downloads Chromium and Firefox, and builds the
+server. The system-package setup uses Playwright's `install-deps` and requires
+apt/root access on the first setup. This requires Node.js 18+, npm 8+, Git, and
+internet access; no Brave API key is required. Later starts reuse the install
+and check that the browsers are present. Set `MCP_INSTALL_DIR` to change the
+install location, or set `MCP_SERVER_PATH` to an already-built `dist/index.js`
+to use an existing MCP server instead of installing one; existing installs must
+also have Playwright's Linux system dependencies available.
 
 The MCP server uses multiple search engines and may launch headless browsers.
 Search queries leave the notebook and are sent to the search engines; do not

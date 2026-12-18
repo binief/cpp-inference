@@ -100,10 +100,24 @@ fi
             self.assertIn('git clone --depth 1 --branch v0.3.2', calls)
             self.assertIn('npm install --no-audit --no-fund', calls)
             self.assertIn('npm run build', calls)
+            self.assertIn('playwright install-deps chromium firefox', calls)
             self.assertIn('playwright install chromium firefox', calls)
+            self.assertLess(calls.index('playwright install-deps chromium firefox'),
+                            calls.index('playwright install chromium firefox'))
             self.assertLess(calls.index('playwright install chromium firefox'), calls.index('npm run build'))
+            self.assertTrue((mcp / '.cpp-inference-playwright-deps-ready').exists())
             self.assertIn(f'--search-backend mcp --search-count 3 --mcp-server {mcp}/dist/index.js', calls)
             self.assertTrue((mcp / '.cpp-inference-ready').exists())
+
+            # Existing MCP installs from before the system-dependency marker
+            # must repair Playwright's missing Linux libraries on the next start.
+            (mcp / '.cpp-inference-playwright-deps-ready').unlink()
+            result = subprocess.run(['bash', 'start.sh'], cwd=ROOT, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 42, result.stderr)
+            calls = log.read_text()
+            self.assertEqual(calls.count('npm install --no-audit --no-fund'), 1)
+            self.assertEqual(calls.count('npm run build'), 1)
+            self.assertEqual(calls.count('playwright install-deps chromium firefox'), 2)
 
     def test_wrapt_is_installed_before_other_dependencies_and_reused(self):
         with tempfile.TemporaryDirectory() as tmp:
