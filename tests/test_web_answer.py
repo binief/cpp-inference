@@ -99,6 +99,22 @@ for line in sys.stdin:
             results = web.search_mcp('test query', str(server), 2, node=sys.executable, timeout=5)
             self.assertEqual(results, [{'title': 'Example', 'url': 'https://example.org/', 'snippet': 'Useful text'}])
 
+    def test_mcp_server_exit_includes_stderr_diagnostic(self):
+        script = '''
+import sys
+sys.stdin.readline()
+print("MCP startup failed: missing package", file=sys.stderr, flush=True)
+sys.exit(7)
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            server = Path(tmp) / 'broken_server.py'
+            server.write_text(script)
+            with self.assertRaises(web.SearchError) as raised:
+                web.search_mcp('test', str(server), node=sys.executable, timeout=5)
+            self.assertIn('MCP server exited before returning search results', str(raised.exception))
+            self.assertIn('exit code 7', str(raised.exception))
+            self.assertIn('MCP startup failed: missing package', str(raised.exception))
+
     def test_mcp_timeout(self):
         with tempfile.TemporaryDirectory() as tmp:
             server = Path(tmp) / 'stall.py'

@@ -14,6 +14,7 @@ import signal
 import time
 import subprocess
 import sys
+import tempfile
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -114,17 +115,55 @@ def parse_mcp_summaries(result, count):
     return normalize_results(entries, count)
 
 
+def _mcp_stderr_details(log_file):
+    try:
+        log_file.flush()
+        log_file.seek(0, os.SEEK_END)
+        size = log_file.tell()
+        log_file.seek(max(0, size - 8192))
+        text = log_file.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    errors = [line for line in lines if re.search(
+        r"error|failed|exception|not found|missing|denied|timed out", line, re.IGNORECASE)]
+    return " | ".join(errors[-4:])[-1000:]
+
+
 def search_mcp(query, server_path, count=3, node="node", timeout=90):
     if not query.strip() or not 1 <= count <= 5:
         raise SearchError("Invalid search question or result count.")
     if not server_path:
         raise SearchError("Pass --mcp-server with the path to web-search-mcp/dist/index.js.")
     # The server is an explicitly selected local executable, never a URL from results.
+    stderr_log = tempfile.TemporaryFile()
     try:
         process = subprocess.Popen([node, server_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, start_new_session=True)
+                                   stderr=stderr_log, start_new_session=True)
     except OSError as exc:
+        stderr_log.close()
         raise SearchError("Could not start MCP server; check Node.js and --mcp-server.") from exc
+    terminated = False
+
+    def terminate_process_group():
+        nonlocal terminated
+        if terminated:
+            return
+        terminated = True
+        # The server can launch browser children; stop the whole process group.
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+
     deadline = time.monotonic() + timeout
     buffer = b""
     received = 0
@@ -155,7 +194,9 @@ def search_mcp(query, server_path, count=3, node="node", timeout=90):
                         raise SearchError("MCP search timed out.")
                     chunk = os.read(process.stdout.fileno(), 65536)
                     if not chunk:
-                        raise SearchError("MCP server exited before returning search results.")
+                        exit_code = process.poll()
+                        status = f" (exit code {exit_code})" if exit_code is not None else ""
+                        raise SearchError(f"MCP server exited before returning search results{status}.")
                     received += len(chunk)
                     if received > MAX_RESPONSE_BYTES:
                         raise SearchError("MCP response exceeded the size limit.")
@@ -171,24 +212,27 @@ def search_mcp(query, server_path, count=3, node="node", timeout=90):
         send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
             "name": "get-web-search-summaries", "arguments": {"query": query, "limit": count}}})
         return parse_mcp_summaries(receive(2), count)
+    except SearchError as exc:
+        terminate_process_group()
+        details = _mcp_stderr_details(stderr_log)
+        if details:
+            raise SearchError(f"{exc} MCP diagnostic: {details}") from exc
+        raise
     except (BrokenPipeError, OSError) as exc:
-        raise SearchError("MCP server communication failed.") from exc
+        terminate_process_group()
+        details = _mcp_stderr_details(stderr_log)
+        message = "MCP server communication failed."
+        if details:
+            message += f" MCP diagnostic: {details}"
+        raise SearchError(message) from exc
     finally:
-        # The server can launch browser children. Stop the whole process group.
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
+        terminate_process_group()
+        for stream in (process.stdin, process.stdout):
             try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+                stream.close()
+            except (OSError, ValueError):
                 pass
-            process.wait()
-        process.stdin.close()
-        process.stdout.close()
+        stderr_log.close()
 
 
 def make_prompt(question, results):
