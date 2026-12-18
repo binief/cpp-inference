@@ -168,9 +168,11 @@ transformer forward pass runs in the C++ engine; there is no llama.cpp dependenc
 This is a new experimental path, not GGUF support. It exports FP32 weights (about
 4.4 GB), so reserve sufficient RAM and disk space for both the source checkpoint
 and exported model; conversion temporarily holds the source model in memory.
-Generation is greedy and not streamed. Prefill processes one token at a time and
-may be slow. Timings for prefill and decode are printed separately by the engine;
-they do not include model loading, tokenizer startup or search.
+Generation is greedy. The OpenAI-compatible endpoint supports server-sent event
+(SSE) streaming when requested; prefill still processes one token at a time and
+may be slow before the first generated text arrives. Timings for prefill and
+decode are printed separately by the engine; they do not include model loading,
+tokenizer startup or search.
 
 ```bash
 # In Kaggle, enable internet and install dependencies if needed.
@@ -239,6 +241,20 @@ curl http://127.0.0.1:8000/v1/chat/completions \\
   -d '{"model":"tinyllama","messages":[{"role":"user","content":"Hello!"}],"max_tokens":64,"temperature":0}'
 ```
 
+Request an OpenAI-compatible SSE response with `stream: true` (use `curl -N` to
+disable curl's output buffering):
+
+```bash
+curl -N http://127.0.0.1:8000/v1/chat/completions \\
+  -H 'Content-Type: application/json' \\
+  -d '{"model":"tinyllama","messages":[{"role":"user","content":"Hello!"}],"max_tokens":64,"stream":true,"stream_options":{"include_usage":true}}'
+```
+
+The server sends `chat.completion.chunk` events and ends with `data: [DONE]`.
+Text deltas are decoded incrementally; unstable trailing Unicode bytes are held
+until they decode cleanly. The first generated text still waits for prompt
+prefill, which may take time on CPU.
+
 For a Kaggle notebook where you want to keep using other cells, launch the script
 with `subprocess.Popen(["./start.sh"])` from the repository directory and stop
 that process when finished. The endpoint is local to the notebook; accessing it
@@ -246,14 +262,15 @@ from outside requires networking provided and secured by the environment.
 
 ### Endpoint behavior and security
 
-- Implements `GET /v1/models`, `GET /health`, and non-streaming
-  `POST /v1/chat/completions` for the model ID `tinyllama` with text-only
-  `system`, `user`, and `assistant` messages. The model stays loaded; requests
-  are processed one at a time. The endpoint does **not** automatically search
-  the web.
+- Implements `GET /v1/models`, `GET /health`, and `POST /v1/chat/completions`
+  for the model ID `tinyllama` with text-only `system`, `user`, and `assistant`
+  messages. Requests can use ordinary JSON responses or SSE (`"stream": true`);
+  optional `stream_options: {"include_usage": true}` adds a final usage chunk.
+  The model stays loaded and requests are processed one at a time. The endpoint
+  does **not** automatically search the web.
 - Only greedy decoding (`temperature: 0`, `top_p: 1`, `n: 1`) is supported;
-  omitted temperature defaults to greedy. Streaming, tools, images, and other
-  unsupported parameters return an error rather than being silently ignored.
+  omitted temperature defaults to greedy. Tools, images, and other unsupported
+  parameters return an error rather than being silently ignored.
 - Default maximum output is 256 tokens, with the prompt and requested output
   together limited by the exported context window. TinyLlama quality and speed
   are not guaranteed, and the previous random-model tests aren't a validation

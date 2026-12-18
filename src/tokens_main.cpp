@@ -27,11 +27,18 @@ int main(int argc, char** argv) {
         if (server) {
             if (logits) throw std::runtime_error("--server cannot be combined with --logits");
             std::cout << "READY" << std::endl;
+            // Requests are "LIMIT IDS..." or "stream LIMIT IDS...". Stream
+            // mode writes a flushed token record followed by one done record.
             std::string line;
             while (std::getline(std::cin, line)) {
                 try {
                     std::istringstream input(line);
                     int limit, token;
+                    bool streaming = line.rfind("stream ", 0) == 0;
+                    if (streaming) {
+                        std::string command;
+                        input >> command;
+                    }
                     if (!(input >> limit) || limit < 1 || limit > engine.model.cfg.max_seq_len)
                         throw std::runtime_error("invalid max tokens");
                     std::vector<int> prompt;
@@ -54,8 +61,10 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < limit; ++i) {
                         int next = engine.generate_one(sampler);
                         if (next < 0) { stopped = true; break; }
-                        generated.push_back(next);
+                        if (streaming) std::cout << "token " << next << std::endl;
+                        else generated.push_back(next);
                     }
+                    if (streaming) std::cout << "done ";
                     std::cout << (stopped ? "stop" : "length");
                     for (int next : generated) std::cout << ' ' << next;
                     std::cout << std::endl;

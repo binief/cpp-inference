@@ -2,6 +2,7 @@
 """Minimal OpenAI-compatible chat endpoint backed by a persistent C++ worker."""
 import argparse
 import hmac
+import itertools
 import json
 import os
 import signal
@@ -52,17 +53,29 @@ class Backend:
         if self.process.stdout:
             self.process.stdout.close()
 
-    def complete(self, body):
+    def prepare(self, body):
         if not isinstance(body, dict):
             raise APIError('Request body must be a JSON object')
-        allowed = {'model', 'messages', 'max_tokens', 'max_completion_tokens', 'temperature', 'top_p', 'n', 'stream'}
+        allowed = {
+            'model', 'messages', 'max_tokens', 'max_completion_tokens',
+            'temperature', 'top_p', 'n', 'stream', 'stream_options',
+        }
         unsupported = set(body) - allowed
         if unsupported:
             raise APIError('Unsupported parameters: ' + ', '.join(sorted(unsupported)))
         if body.get('model') != MODEL_ID:
             raise APIError(f'model must be {MODEL_ID!r}', 404, 'model_not_found')
-        if body.get('stream', False) is not False:
-            raise APIError('streaming is not supported')
+        if not isinstance(body.get('stream', False), bool):
+            raise APIError('stream must be a boolean')
+        options = body.get('stream_options')
+        if options is not None:
+            valid_options = (
+                body.get('stream', False) and isinstance(options, dict) and
+                not (set(options) - {'include_usage'}) and
+                isinstance(options.get('include_usage', False), bool)
+            )
+            if not valid_options:
+                raise APIError('stream_options supports only include_usage with streaming enabled')
         if body.get('n', 1) != 1 or isinstance(body.get('n', 1), bool):
             raise APIError('Only n=1 is supported')
         if body.get('temperature', 0) != 0 or isinstance(body.get('temperature', 0), bool):
@@ -89,6 +102,10 @@ class Backend:
             raise APIError('Prompt plus max_tokens exceeds the model context window', code='context_length_exceeded')
         if self.process.poll() is not None:
             raise APIError('Inference worker is unavailable', 503, 'server_error')
+        return tokens, limit
+
+    def complete(self, body):
+        tokens, limit = self.prepare(body)
         try:
             self.process.stdin.write(str(limit) + ' ' + ' '.join(map(str, tokens)) + '\n')
             self.process.stdin.flush()
@@ -98,7 +115,7 @@ class Backend:
             generated = [int(t) for t in response[1:]]
             if len(generated) > limit or any(t < 0 or t >= self.config['vocab_size'] for t in generated):
                 raise ValueError('invalid generated tokens')
-            content = self.tokenizer.decode(generated, skip_special_tokens=True)
+            content = self.tokenizer.decode(generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)
         except (OSError, ValueError) as exc:
             raise APIError('Inference worker failed', 503, 'server_error') from exc
         # A stop result includes one sampled EOS token not returned in generated.
@@ -109,6 +126,84 @@ class Backend:
                              'finish_reason': response[0]}],
                 'usage': {'prompt_tokens': len(tokens), 'completion_tokens': completion_tokens,
                           'total_tokens': len(tokens) + completion_tokens}}
+
+
+    def start_stream(self, tokens, limit):
+        try:
+            self.process.stdin.write('stream ' + str(limit) + ' ' + ' '.join(map(str, tokens)) + '\n')
+            self.process.stdin.flush()
+        except (OSError, ValueError) as exc:
+            raise APIError('Inference worker failed', 503, 'server_error') from exc
+
+    def stream_events(self, limit):
+        # Always consume through the terminal marker, including after a client
+        # disconnect, so the next request cannot receive stale token lines.
+        finished = False
+        count = 0
+        try:
+            while True:
+                parts = self.process.stdout.readline().split()
+                if len(parts) == 2 and parts[0] == 'token':
+                    token = int(parts[1])
+                    count += 1
+                    if count > limit or not 0 <= token < self.config['vocab_size']:
+                        raise ValueError('invalid worker token')
+                    yield ('token', token)
+                elif len(parts) == 2 and parts[0] == 'done' and parts[1] in ('stop', 'length'):
+                    finished = True
+                    yield ('done', parts[1])
+                    return
+                else:
+                    raise ValueError('invalid worker response')
+        except (OSError, ValueError) as exc:
+            self.close()
+            raise APIError('Inference worker failed', 503, 'server_error') from exc
+        finally:
+            if not finished and self.process.poll() is None:
+                # A disconnected client must not leave unread output in the pipe.
+                try:
+                    while True:
+                        line = self.process.stdout.readline()
+                        if not line:
+                            break
+                        if line.startswith('done ') or line.strip() == 'error':
+                            break
+                except OSError:
+                    self.close()
+
+
+class StreamDecoder:
+    """Decode cumulative token prefixes while buffering unstable UTF-8."""
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.tokens = []
+        self.previous = ''
+        self.emitted = ''
+
+    def push(self, token=None, final=False):
+        if token is not None:
+            self.tokens.append(token)
+        text = self.tokenizer.decode(self.tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+        if not text.startswith(self.emitted):
+            raise APIError('Tokenizer changed previously streamed text', 503, 'server_error')
+        if final:
+            end = len(text)
+        else:
+            # Emit only text that survived another cumulative decode. This
+            # keeps incomplete multibyte characters from leaking as U+FFFD,
+            # while allowing ordinary subword pieces to stream immediately.
+            stable = 0
+            while stable < min(len(self.previous), len(text)) and self.previous[stable] == text[stable]:
+                stable += 1
+            replacement = text.find('\ufffd', len(self.emitted), stable)
+            if replacement >= 0:
+                stable = replacement
+            end = stable
+        end = max(end, len(self.emitted))
+        piece = text[len(self.emitted):end]
+        self.emitted = text[:end]
+        self.previous = text
+        return piece
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -159,11 +254,73 @@ class Handler(BaseHTTPRequestHandler):
                 data = json.loads(self.rfile.read(int(length)))
             except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
                 raise APIError('Invalid JSON body') from exc
-            self.respond(200, self.server.backend.complete(data))
+            if isinstance(data, dict) and data.get('stream') is True:
+                self.stream_chat(data)
+            else:
+                self.respond(200, self.server.backend.complete(data))
         except APIError as exc:
             self.respond(exc.status, {'error': {'message': str(exc), 'type': exc.code, 'code': exc.code}})
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+
+    def stream_chat(self, body):
+        backend = self.server.backend
+        tokens, limit = backend.prepare(body)
+        backend.start_stream(tokens, limit)
+        events = backend.stream_events(limit)
+        # Start the generator before headers so cleanup can drain it even if
+        # the client disconnects before the first chunk is written.
+        first = next(events)
+        request_id, created = 'chatcmpl-' + uuid.uuid4().hex, int(time.time())
+        decoder = StreamDecoder(backend.tokenizer)
+        generated = 0
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('Connection', 'close')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.end_headers()
+
+            def send(chunk):
+                self.wfile.write(('data: ' + json.dumps(chunk, ensure_ascii=False) + '\n\n').encode('utf-8'))
+                self.wfile.flush()
+
+            def chunk(delta, reason=None):
+                return {'id': request_id, 'object': 'chat.completion.chunk', 'created': created,
+                        'model': MODEL_ID, 'choices': [{'index': 0, 'delta': delta, 'finish_reason': reason}]}
+
+            send(chunk({'role': 'assistant'}))
+            for kind, value in itertools.chain([first], events):
+                if kind == 'token':
+                    generated += 1
+                    text = decoder.push(value)
+                    if text:
+                        send(chunk({'content': text}))
+                else:
+                    text = decoder.push(final=True)
+                    if text:
+                        send(chunk({'content': text}))
+                    send(chunk({}, value))
+                    if (body.get('stream_options') or {}).get('include_usage', False):
+                        count = generated + (1 if value == 'stop' else 0)
+                        send({'id': request_id, 'object': 'chat.completion.chunk', 'created': created,
+                              'model': MODEL_ID, 'choices': [],
+                              'usage': {'prompt_tokens': len(tokens), 'completion_tokens': count,
+                                        'total_tokens': len(tokens) + count}})
+                    self.wfile.write(b'data: [DONE]\n\n')
+                    self.wfile.flush()
+        except APIError as exc:
+            # Headers have already been sent; signal failure in-band and close.
+            try:
+                self.wfile.write(('data: ' + json.dumps({'error': {'message': str(exc), 'type': exc.code, 'code': exc.code}}) + '\n\n').encode())
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+        finally:
+            events.close()
 
 
 def main():
