@@ -17,7 +17,7 @@ public:
     // scratch buffers (allocated once)
     std::vector<float> x_buf, h_buf, q_buf, k_buf, v_buf, attn_buf, gate_buf, up_buf, logits_buf;
 
-    void load(const std::string& model_dir);
+    void load(const std::string& model_dir, bool load_tokenizer = true);
     void reset();
 
     // Process prompt tokens, return logits for next token
