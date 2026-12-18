@@ -8,7 +8,86 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class StartScriptTest(unittest.TestCase):
-    def test_default_installs_and_selects_web_search_mcp(self):
+    def test_default_uses_playwright_fetch_mcp_and_checks_runtime_setup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            fake_bin = tmp / 'bin'
+            fake_bin.mkdir()
+            log = tmp / 'calls'
+            deps = tmp / 'deps-installed'
+            venv = tmp / 'venv'
+            (venv / 'bin').mkdir(parents=True)
+            model = tmp / 'model'
+            (model / 'tokenizer').mkdir(parents=True)
+            (model / 'config.json').write_text('{}')
+            (model / 'weights.bin').touch()
+            playwright_install = tmp / 'playwright-install'
+
+            (fake_bin / 'node').write_text('''#!/usr/bin/env bash
+if [[ "$1" == '-p' ]]; then echo 20; else echo v20.0.0; fi
+''')
+            (fake_bin / 'npm').write_text('''#!/usr/bin/env bash
+if [[ "$1" == '--version' ]]; then echo 10.9.8; else exit 1; fi
+''')
+            (fake_bin / 'npx').write_text('''#!/usr/bin/env bash
+printf 'npx %s\\n' "$*" >> "$TEST_LOG"
+''')
+            (fake_bin / 'uvx').write_text('''#!/usr/bin/env bash
+exit 0
+''')
+            (fake_bin / 'cmake').write_text('''#!/usr/bin/env bash
+printf 'cmake %s\\n' "$*" >> "$TEST_LOG"
+''')
+            fake_python = venv / 'bin/python'
+            fake_python.write_text(r'''#!/usr/bin/env bash
+set -eu
+printf 'python %s\\n' "$*" >> "$TEST_LOG"
+if [[ "$1" == 'tools/openai_server.py' ]]; then
+  printf 'server %s\\n' "$*" >> "$TEST_LOG"
+  exit 42
+elif [[ "$1" == '-m' && "$2" == 'pip' && "$3" == '--version' ]]; then
+  exit 0
+elif [[ "$1" == '-c' && "$2" == *'version_info'* ]]; then
+  echo 3.11
+elif [[ "$1" == '-c' && "$2" == 'import wrapt' ]]; then
+  exit 0
+elif [[ "$1" == '-c' && "$2" == *'import sys, numpy'* ]]; then
+  [[ -f "$DEPS_MARKER" ]]
+elif [[ "$1" == '-m' && "$2" == 'pip' && "$3" == 'install' ]]; then
+  touch "$DEPS_MARKER"
+else
+  exit 99
+fi
+''')
+            for path in fake_bin.iterdir():
+                path.chmod(0o755)
+            fake_python.chmod(0o755)
+            env = dict(os.environ)
+            for key in ('WEB_SEARCH_BACKEND', 'MCP_SERVER_PATH', 'MCP_PLAYWRIGHT_COMMAND',
+                        'MCP_FETCH_COMMAND'):
+                env.pop(key, None)
+            env.update({
+                'PATH': str(fake_bin) + os.pathsep + env['PATH'],
+                'PYTHON_BIN': 'python3', 'VENV_DIR': str(venv), 'MODEL_DIR': str(model),
+                'PLAYWRIGHT_INSTALL_DIR': str(playwright_install),
+                'TEST_LOG': str(log), 'DEPS_MARKER': str(deps),
+            })
+            for _ in range(2):
+                result = subprocess.run(['bash', 'start.sh'], cwd=ROOT, env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 42, result.stderr)
+            calls = log.read_text()
+            install_deps = 'npx --yes --package=@playwright/mcp@latest playwright install-deps chromium'
+            install_browser = 'npx --yes --package=@playwright/mcp@latest playwright install chromium'
+            self.assertEqual(calls.count(install_deps), 1)
+            self.assertEqual(calls.count(install_browser), 2)
+            self.assertLess(calls.index(install_deps), calls.index(install_browser))
+            self.assertTrue((playwright_install / '.cpp-inference-playwright-deps-ready').exists())
+            self.assertIn('--search-backend mcp --search-count 3', calls)
+            self.assertIn('--playwright-command npx --yes @playwright/mcp@latest --headless --no-sandbox', calls)
+            self.assertIn('--fetch-command uvx mcp-server-fetch', calls)
+
+    def test_legacy_backend_installs_and_selects_web_search_mcp(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             fake_bin = tmp / 'bin'
@@ -87,7 +166,7 @@ fi
                 path.chmod(0o755)
             fake_python.chmod(0o755)
             env = dict(os.environ)
-            env.pop('WEB_SEARCH_BACKEND', None)
+            env['WEB_SEARCH_BACKEND'] = 'legacy-mcp'
             env.pop('MCP_SERVER_PATH', None)
             env.update({
                 'PATH': str(fake_bin) + os.pathsep + env['PATH'],
@@ -106,7 +185,7 @@ fi
                             calls.index('playwright install chromium firefox'))
             self.assertLess(calls.index('playwright install chromium firefox'), calls.index('npm run build'))
             self.assertTrue((mcp / '.cpp-inference-playwright-deps-ready').exists())
-            self.assertIn(f'--search-backend mcp --search-count 3 --mcp-server {mcp}/dist/index.js', calls)
+            self.assertIn(f'--search-backend legacy-mcp --search-count 3 --mcp-server {mcp}/dist/index.js', calls)
             self.assertTrue((mcp / '.cpp-inference-ready').exists())
 
             # Existing MCP installs from before the system-dependency marker
