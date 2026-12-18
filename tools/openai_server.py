@@ -22,8 +22,10 @@ if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 from web_answer import (
     DEFAULT_FETCH_COMMAND,
+    DEFAULT_FREE_SEARCH_COMMAND,
     DEFAULT_PLAYWRIGHT_COMMAND,
     SearchError,
+    search_free_mcp,
     search_mcp,
     search_web,
     search_with_mcp,
@@ -134,12 +136,13 @@ def source_section(results):
 
 class Backend:
     def __init__(self, model, engine, max_output, search_backend='mcp', mcp_server=None,
-                 search_count=3, playwright_command=None, fetch_command=None):
+                 search_count=3, playwright_command=None, fetch_command=None,
+                 free_search_command=None):
         from transformers import AutoTokenizer
         self.config = json.loads((model / 'config.json').read_text())
         self.tokenizer = AutoTokenizer.from_pretrained(model / 'tokenizer', local_files_only=True)
-        if search_backend not in ('brave', 'mcp', 'legacy-mcp', 'off'):
-            raise ValueError('search backend must be mcp, legacy-mcp, brave, or off')
+        if search_backend not in ('brave', 'mcp', 'free-search', 'legacy-mcp', 'off'):
+            raise ValueError('search backend must be mcp, free-search, legacy-mcp, brave, or off')
         if not 1 <= search_count <= 5:
             raise ValueError('search count must be between 1 and 5')
         if search_backend == 'legacy-mcp' and not mcp_server:
@@ -150,6 +153,8 @@ class Backend:
         self.playwright_command = (playwright_command or os.environ.get('MCP_PLAYWRIGHT_COMMAND') or
                                    DEFAULT_PLAYWRIGHT_COMMAND)
         self.fetch_command = fetch_command or os.environ.get('MCP_FETCH_COMMAND') or DEFAULT_FETCH_COMMAND
+        self.free_search_command = (free_search_command or os.environ.get('MCP_FREE_SEARCH_COMMAND') or
+                                    DEFAULT_FREE_SEARCH_COMMAND)
         self.search_count = search_count
         self.process = subprocess.Popen([str(engine), '--model', str(model), '--server'],
                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -229,6 +234,9 @@ class Backend:
                 elif self.search_backend == 'mcp':
                     results = search_with_mcp(
                         query, self.playwright_command, self.fetch_command, self.search_count)
+                elif self.search_backend == 'free-search':
+                    results = search_free_mcp(
+                        query, self.free_search_command, self.search_count)
                 elif self.search_backend == 'legacy-mcp':
                     results = search_mcp(query, self.mcp_server, self.search_count)
                 else:
@@ -486,7 +494,7 @@ def main():
     ap.add_argument('--host', default='127.0.0.1')
     ap.add_argument('--port', type=int, default=8000)
     ap.add_argument('--max-output', type=int, default=256)
-    ap.add_argument('--search-backend', choices=('brave', 'mcp', 'legacy-mcp', 'off'),
+    ap.add_argument('--search-backend', choices=('brave', 'mcp', 'free-search', 'legacy-mcp', 'off'),
                     default=os.environ.get('WEB_SEARCH_BACKEND', 'mcp'),
                     help='Search every user request before generation (default: Playwright+Fetch MCP); off disables grounding')
     ap.add_argument('--mcp-server', default=default_mcp_server_path(),
@@ -497,6 +505,9 @@ def main():
     ap.add_argument('--fetch-command', default=os.environ.get(
         'MCP_FETCH_COMMAND', DEFAULT_FETCH_COMMAND),
         help='Fetch MCP stdio command')
+    ap.add_argument('--free-search-command', default=os.environ.get(
+        'MCP_FREE_SEARCH_COMMAND', DEFAULT_FREE_SEARCH_COMMAND),
+        help='free-search-mcp stdio command (default: uvx free-search-mcp)')
     ap.add_argument('--search-count', type=int, default=os.environ.get('WEB_SEARCH_COUNT', 3),
                     help='Number of live search results to ground each answer (1-5)')
     args = ap.parse_args()
@@ -517,7 +528,8 @@ def main():
                           search_backend=args.search_backend, mcp_server=args.mcp_server,
                           search_count=args.search_count,
                           playwright_command=args.playwright_command,
-                          fetch_command=args.fetch_command)
+                          fetch_command=args.fetch_command,
+                          free_search_command=args.free_search_command)
         if args.search_backend == 'brave' and not os.environ.get('BRAVE_SEARCH_API_KEY'):
             print('WARNING: BRAVE_SEARCH_API_KEY is missing; chat requests will fail closed until it is configured.',
                   file=sys.stderr)

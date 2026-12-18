@@ -20,10 +20,12 @@ from urllib.request import Request, urlopen
 
 SEARCH_URL = "https://api.search.brave.com/res/v1/web/search"
 MCP_SEARCH_URL = "https://html.duckduckgo.com/html/"
+DEFAULT_FREE_SEARCH_COMMAND = "uvx free-search-mcp"
 DEFAULT_PLAYWRIGHT_COMMAND = "npx --yes @playwright/mcp@latest --headless --no-sandbox"
 DEFAULT_FETCH_COMMAND = "uvx mcp-server-fetch"
 MAX_RESPONSE_BYTES = 2_000_000
 MAX_FETCH_CHARS = 16_000
+MAX_FREE_SEARCH_PAGE_CHARS = 4_000
 MAX_FETCH_EXCERPT_CHARS = 2_000
 
 
@@ -153,7 +155,7 @@ def normalize_candidates(entries, count):
         if len(candidates) == count:
             break
     if not candidates:
-        raise SearchError("Playwright returned no usable search links; no answer was generated.")
+        raise SearchError("Search returned no usable links; no answer was generated.")
     return candidates
 
 
@@ -503,6 +505,122 @@ def search_with_mcp(query, playwright_command=None, fetch_command=None, count=3,
     return fetched
 
 
+def _free_search_exec_code(query, count):
+    """Return bounded JS for Free Search's sandboxed `web.research` host API."""
+    query_literal = json.dumps(query, ensure_ascii=True)
+    return "\n".join((
+        "async () => {",
+        f"  const brief = await web.research({query_literal}, {{ depth: {count} }});",
+        "  const hits = Array.isArray(brief?.search?.results) ? brief.search.results : [];",
+        "  const pages = Array.isArray(brief?.pages) ? brief.pages : [];",
+        "  return {",
+        f"    sources: hits.slice(0, {count}).map(hit => ({{ title: String(hit?.title || ''), url: String(hit?.url || ''), snippet: String(hit?.snippet || '') }})),",
+        f"    pages: pages.slice(0, {count}).map(page => ({{ title: String(page?.title || ''), url: String(page?.url || ''), content: String(page?.content || '').slice(0, {MAX_FREE_SEARCH_PAGE_CHARS}) }}))",
+        "  };",
+        "}",
+    ))
+
+
+def parse_free_search_research(result, count):
+    """Extract fetched research passages, retaining result snippets as a fallback."""
+    if not isinstance(result, dict) or result.get("isError"):
+        raise SearchError("free-search-mcp research returned an error.")
+    payload = result.get("structuredContent")
+    if not isinstance(payload, dict):
+        payload = _json_from_text(_mcp_result_text(result))
+    if not isinstance(payload, dict):
+        raise SearchError("free-search-mcp returned an unrecognized research response.")
+    sources = payload.get("sources", [])
+    pages = payload.get("pages", [])
+    if not isinstance(sources, list) or not isinstance(pages, list):
+        raise SearchError("free-search-mcp returned invalid sources or pages.")
+
+    # ResearchBrief pages normally align with search hits. Merge both lists to
+    # tolerate a missing/invalid hit while preserving search-result order.
+    candidates = normalize_candidates(sources + pages, count)
+    sources_by_url = {}
+    pages_by_url = {}
+    for source in sources:
+        if isinstance(source, dict):
+            url = _normalize_url(_unwrap_search_redirect(source.get("url", "")))
+            if url:
+                sources_by_url.setdefault(url, source)
+    for page in pages:
+        if isinstance(page, dict):
+            url = _normalize_url(_unwrap_search_redirect(page.get("url", "")))
+            if url:
+                pages_by_url[url] = page
+
+    results = []
+    for candidate in candidates:
+        page = pages_by_url.get(candidate["url"], {})
+        source = sources_by_url.get(candidate["url"], {})
+        title = clean_text(page.get("title"), 160) or candidate["title"]
+        # Prefer retrieved page text; use Free Search's own result excerpt only
+        # when research could not read that page.
+        snippet = clean_text(page.get("content"), MAX_FETCH_CHARS)
+        if not snippet:
+            snippet = clean_text(source.get("snippet"), 350)
+        if snippet:
+            results.append({
+                "title": title,
+                "url": candidate["url"],
+                "snippet": snippet[:MAX_FETCH_EXCERPT_CHARS],
+            })
+        if len(results) == count:
+            break
+    if not results:
+        raise SearchError("free-search-mcp returned no usable web excerpts; no answer was generated.")
+    return results
+
+
+def parse_free_search_summaries(result, count):
+    """Parse the Markdown `search` tool response used if `web.research` fails."""
+    if not isinstance(result, dict) or result.get("isError"):
+        raise SearchError("free-search-mcp search returned an error.")
+    text = _mcp_result_text(result)
+    pattern = r"(?ms)^##\s+\d+\.\s+(.*?)\r?\n<([^>\r\n]+)>\r?\n(.*?)(?=^##\s+\d+\.\s|\Z)"
+    entries = []
+    for title, url, body in re.findall(pattern, text):
+        snippet = " ".join(line[2:].strip() for line in body.splitlines() if line.startswith("> "))
+        if title.strip() and snippet:
+            entries.append({"title": title.strip(), "url": url.strip(), "description": snippet})
+    return normalize_results(entries, count)
+
+
+def search_free_mcp(query, command=None, count=3, timeout=120):
+    """Use free-search-mcp's keyless multi-engine search and page retrieval."""
+    if not isinstance(query, str) or not query.strip() or len(query) > 1000 or not 1 <= count <= 5:
+        raise SearchError("Invalid search question or result count.")
+    command = command or os.environ.get("MCP_FREE_SEARCH_COMMAND") or DEFAULT_FREE_SEARCH_COMMAND
+    with MCPStdioClient(command, "free-search-mcp", timeout=timeout) as client:
+        try:
+            research = client.call_tool("exec", {
+                "code": _free_search_exec_code(query, count),
+                "max_tokens": 20000,
+                "timeout_s": min(90, timeout),
+            })
+            return parse_free_search_research(research, count)
+        except SearchError as research_error:
+            # Preserve a useful snippets-only fallback if page reads or `exec`
+            # are unavailable. The outer workflow still fails closed if both
+            # tools return no usable evidence.
+            try:
+                summaries = client.call_tool("search", {
+                    "query": query,
+                    "scope": "web",
+                    "limit": count,
+                    "max_age_hours": 0,
+                })
+                return parse_free_search_summaries(summaries, count)
+            except SearchError as search_error:
+                raise SearchError(
+                    "free-search-mcp research and search both failed. "
+                    f"Research: {clean_text(str(research_error), 300)} "
+                    f"Search: {clean_text(str(search_error), 300)}"
+                ) from research_error
+
+
 def make_prompt(question, results):
     sources = "\n".join(
         f"[{i}] {item['title']}\nURL: {item['url']}\n{item['snippet']}"
@@ -521,8 +639,11 @@ def main(argv=None):
     parser.add_argument("--engine", help="Path to engine executable (default depends on --engine-mode)")
     parser.add_argument("--engine-mode", choices=["native", "tinyllama"], default="native",
                         help="Use the native tokenizer or the TinyLlama Hugging Face tokenizer")
-    parser.add_argument("--backend", choices=["mcp", "brave", "legacy-mcp"], default="mcp",
-                        help="Use Playwright+Fetch MCP (default), Brave snippets, or the old web-search-mcp server")
+    parser.add_argument("--backend", choices=["mcp", "free-search", "brave", "legacy-mcp"], default="mcp",
+                        help="Use Playwright+Fetch MCP (default), free-search-mcp, Brave snippets, or the old web-search-mcp server")
+    parser.add_argument("--free-search-command", default=os.environ.get(
+        "MCP_FREE_SEARCH_COMMAND", DEFAULT_FREE_SEARCH_COMMAND),
+        help="free-search-mcp stdio command (default: uvx free-search-mcp)")
     default_mcp_install_dir = Path(os.environ.get("MCP_INSTALL_DIR") or
                                    Path(__file__).resolve().parents[1] / "build/web-search-mcp")
     default_mcp_server = os.environ.get("MCP_SERVER_PATH") or str(
@@ -552,6 +673,8 @@ def main(argv=None):
             results = search_with_mcp(
                 args.question, args.playwright_command, args.fetch_command, args.count,
                 search_url=args.search_url)
+        elif args.backend == "free-search":
+            results = search_free_mcp(args.question, args.free_search_command, args.count)
         elif args.backend == "legacy-mcp":
             results = search_mcp(args.question, args.mcp_server, args.count)
         else:
