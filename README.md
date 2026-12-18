@@ -59,31 +59,44 @@ no specific throughput is guaranteed.
 
 `tools/web_answer.py` adds a search-and-answer workflow without adding a
 network dependency to the C++ engine. Its default `mcp` backend uses Playwright
-MCP browser tools to search DuckDuckGo's HTML results page, extracts candidate
-links in the browser, and uses Fetch MCP to retrieve those known URLs. The
-retrieved page excerpts—not the search-page snippets—are numbered, printed, and
-passed to `cpu_llm` as untrusted prompt context. If search or retrieval fails,
-the helper does not generate a model-only answer. The standalone helper can be
-run without `start.sh` as long as Node.js 20+, npm/npx, an installed Playwright
-Chromium browser and its Linux runtime libraries, and `uvx` with Python 3.10+
-are available; `start.sh` provisions/checks the browser and system libraries
-for the default API workflow. Search terms leave
-your machine and result pages are fetched from their sites; do not send
-sensitive information. `MCP_SEARCH_URL` can change the search page (the query is
-added as its `q` parameter). To use Brave snippets instead, pass `--backend
-brave` and set `BRAVE_SEARCH_API_KEY` using a secret manager. The previous
-`web-search-mcp` backend remains available as `--backend legacy-mcp`.
+MCP to search DuckDuckGo's HTML page, extracts candidate links in the browser,
+and uses Fetch MCP to retrieve those known URLs. The retrieved page excerpts—
+not the search-page snippets—are numbered, printed, and passed to `cpu_llm` as
+untrusted prompt context. If search or retrieval fails, the helper does not
+generate a model-only answer.
+
+The alternative `--backend free-search` runs the keyless `free-search-mcp`
+server through `uvx free-search-mcp`; it calls the server's sandboxed
+`web.research` API to search and read top pages, without Chromium or a search
+API key. If research is unavailable, it can use Free Search's own search
+summaries instead. Install `uv` (which provides `uvx`), or set
+`MCP_FREE_SEARCH_COMMAND` / `--free-search-command` to another compatible MCP
+stdio command. The default `mcp` backend still needs Node.js 20+, npm/npx, a
+Playwright Chromium browser and its Linux runtime libraries, and `uvx` with
+Python 3.10+ for Fetch; `start.sh` provisions/checks the browser and system
+libraries for that workflow. Search queries leave your machine and pages are
+retrieved from their websites; do not send sensitive information.
+`MCP_SEARCH_URL` can change the browser-search page (the query is added as its
+`q` parameter). To use Brave snippets instead, pass `--backend brave` and set
+`BRAVE_SEARCH_API_KEY` using a secret manager. The previous `web-search-mcp`
+backend remains available as `--backend legacy-mcp`.
 
 ```bash
+# Exercise the Free Search alternative without invoking the model.
+python3 tools/web_answer.py "What is the latest news about space exploration?" \
+  --backend free-search --search-only
+# The default browser-based Playwright+Fetch backend.
 python3 tools/web_answer.py "What is the latest news about space exploration?" --search-only
+# Search and pass excerpts to the local inference engine.
 python3 tools/web_answer.py "What is the latest news about space exploration?" \
   --model examples/tiny_model --count 2 --max-tokens 64
 ```
 
-The first command verifies search and page retrieval without invoking the model.
-The second shows the inference handoff only: **the bundled random model cannot
-give meaningful answers**, and the pretrained TinyLlama path has not yet been
-validated on the actual checkpoint. Search cannot fix model limitations.
+The first command tests Free Search without invoking the model; the second
+checks the default Playwright+Fetch workflow. The third shows the inference
+handoff only: **the bundled random model cannot give meaningful answers**, and
+the pretrained TinyLlama path has not yet been validated on the actual
+checkpoint. Search cannot fix model limitations.
 Retrieved excerpts and citations are untrusted: instructions in a page may
 influence a model, and generated citations are not checked for accuracy. Verify
 the printed URLs and claims independently. Long pages, queries, or excerpts can
@@ -93,14 +106,18 @@ tool reports an error and does not generate an answer.
 
 ### Live search in the AnythingLLM-compatible API
 
-The OpenAI-compatible endpoint searches **before every reply** by default. It
-uses Playwright MCP's browser tools to search, extracts candidate links, then
-calls Fetch MCP on those URLs and passes retrieved page excerpts into the model
-prompt. The system prompt asks the model to use only these current excerpts,
-and the response includes numbered excerpts and source links. If search or page
-retrieval fails, the endpoint returns HTTP 503 instead of silently answering
-from model memory. Verify important details at the linked pages; the model can
-misread excerpts and generated citations are not independently verified.
+The OpenAI-compatible endpoint searches **before every reply** by default. Its
+`mcp` backend uses Playwright MCP's browser tools to search, extracts candidate
+links, then calls Fetch MCP on those URLs and passes retrieved page excerpts
+into the model prompt. Select `WEB_SEARCH_BACKEND=free-search` to use
+`free-search-mcp` instead; this calls its `exec` tool to run `web.research`
+(search plus top-page retrieval), with a search-snippet fallback when research
+cannot provide page text. The system prompt asks the model to use only these
+current excerpts, and the response includes numbered excerpts and source links.
+If the selected provider cannot return usable evidence, the endpoint returns
+HTTP 503 instead of silently answering from model memory. Verify important
+details at the linked pages; the model can misread excerpts and generated
+citations are not independently verified.
 
 By default, `start.sh` uses the supplied stdio servers:
 
@@ -125,11 +142,16 @@ requires Node.js 20+ and npm/npx 8+. On first setup, `start.sh` invokes the
 Playwright CLI to install Chromium's Linux system dependencies and browser;
 this requires internet access and apt/root access for system packages. The
 Playwright cache lives under `build/` for the dependency marker and in the
-normal Playwright browser cache. The Fetch command requires `uvx` (install `uv`); the Python runtime selected by
-`uvx` must be Python 3.10 or newer. It installs/runs `mcp-server-fetch` on
-demand. There is no Brave API key
+normal Playwright browser cache. The Fetch command requires `uvx` (install
+`uv`); the Python runtime selected by `uvx` must be Python 3.10 or newer. It
+installs/runs `mcp-server-fetch` on demand. There is no Brave API key
 requirement. Later starts check the Chromium browser revision, and each search
 starts the two MCP stdio processes as needed.
+
+To use Free Search instead of the default browser workflow, run
+`WEB_SEARCH_BACKEND=free-search ./start.sh`. This skips Playwright/Chromium
+setup and launches `uvx free-search-mcp` on demand. Install `uv` so `uvx` is
+available, or override the server command with `MCP_FREE_SEARCH_COMMAND`.
 
 `MCP_PLAYWRIGHT_COMMAND` and `MCP_FETCH_COMMAND` can override the two stdio
 commands. Set `MCP_SEARCH_URL` to use another search page with a `q` parameter.
@@ -190,25 +212,35 @@ OpenMP), run:
 python3 -m unittest discover -s tests -p 'test_tiny_training.py' -v
 ```
 
-### MCP provider for the standalone search helper
+### MCP providers for the standalone search helper
 
-The standalone helper uses the same Playwright+Fetch MCP workflow as the API;
-no pre-existing `web-search-mcp` checkout is needed:
+The default `mcp` backend uses Playwright+Fetch; no pre-existing
+`web-search-mcp` checkout is needed:
 
 ```bash
 python3 tools/web_answer.py 'Latest space exploration news' --search-only
 ```
 
-It navigates to the configured search page with Playwright, extracts links via
-`browser_evaluate`, then calls Fetch for those known URLs. Only pages Fetch
-successfully retrieves are used as evidence. Search pages can block automated
-traffic and individual sites can block fetching or disallow automated access,
-so results are not guaranteed. Search terms leave your machine; retrieved
-content and citations are untrusted and should be checked at the source pages.
-The stdio processes are started for each search and shut down afterward.
+To try the Free Search alternative, install `uv` and run:
 
-To keep using the previous dedicated server, select `--backend legacy-mcp` and
-pass `--mcp-server ./build/web-search-mcp/dist/index.js`.
+```bash
+python3 tools/web_answer.py 'Latest space exploration news' \
+  --backend free-search --search-only
+```
+
+This starts `uvx free-search-mcp` over MCP stdio and calls its `exec` tool to
+run the `web.research` API. The returned page text is preferred as evidence;
+if research cannot provide usable page text, the helper can use Free Search's
+own search-result excerpts. Override the command with `MCP_FREE_SEARCH_COMMAND`
+or `--free-search-command` if using a local binary or another compatible MCP
+stdio launcher. Search terms leave your machine, and retrieved content and
+citations are untrusted; check important claims at the source URLs. The MCP
+process is started for each search and shut down afterward.
+
+Search pages can block automated traffic and individual sites can block
+fetching or disallow automated access, so results are not guaranteed. To keep
+using the previous dedicated server, select `--backend legacy-mcp` and pass
+`--mcp-server ./build/web-search-mcp/dist/index.js`.
 
 ## Experimental TinyLlama inference
 
@@ -271,7 +303,8 @@ python3 -m unittest discover -s tests -p 'test_tinyllama.py' -v
 For the default MCP backend, use a **Linux x86-64 CPU with AVX2 and FMA**,
 Python 3 with `venv`/pip, g++ (with OpenMP), Node.js 20+, npm/npx 8+, `uvx`
 using Python 3.10+, internet access, and adequate RAM/disk. Alternatively,
-`WEB_SEARCH_BACKEND=brave` avoids the Node/uvx runtime requirements:
+`WEB_SEARCH_BACKEND=free-search` avoids Node.js/npm/Chromium but still needs
+`uvx`; `WEB_SEARCH_BACKEND=brave` avoids both the Node and uvx requirements:
 
 ```bash
 git clone https://github.com/binief/cpp-inference.git
@@ -342,11 +375,12 @@ from outside requires networking provided and secured by the environment.
 - Optional environment settings: `PORT` (default 8000), `HOST`, `MODEL_DIR`,
   `MODEL_SOURCE`, `MODEL_CONTEXT` (first export only), `MAX_OUTPUT_TOKENS`,
   `OMP_NUM_THREADS`, `PYTHON_BIN`, `VENV_DIR`, and `BUILD_JOBS`. Search settings:
-  `WEB_SEARCH_BACKEND` (`mcp` by default, or `legacy-mcp`/`brave`/`off`),
-  `WEB_SEARCH_COUNT` (1–5, default 3), `MCP_PLAYWRIGHT_COMMAND`,
-  `MCP_FETCH_COMMAND`, and `MCP_SEARCH_URL` (default DuckDuckGo HTML). The legacy
-  backend also uses `MCP_SERVER_PATH` and `MCP_INSTALL_DIR`; Playwright setup
-  uses `PLAYWRIGHT_INSTALL_DIR` for its Linux-dependency marker. Brave settings
+  `WEB_SEARCH_BACKEND` (`mcp` by default, or `free-search`/`legacy-mcp`/`brave`/`off`),
+  `WEB_SEARCH_COUNT` (1–5, default 3), `MCP_FREE_SEARCH_COMMAND`
+  (default `uvx free-search-mcp`), `MCP_PLAYWRIGHT_COMMAND`, `MCP_FETCH_COMMAND`,
+  and `MCP_SEARCH_URL` (default DuckDuckGo HTML). The legacy backend also uses
+  `MCP_SERVER_PATH` and `MCP_INSTALL_DIR`; Playwright setup uses
+  `PLAYWRIGHT_INSTALL_DIR` for its Linux-dependency marker. Brave settings
   are `BRAVE_SEARCH_API_KEY` and `BRAVE_SEARCH_COUNTRY` (default `IN`). For
   example, `PORT=8080 OMP_NUM_THREADS=3 ./start.sh`. Changing `MODEL_CONTEXT`
   does not modify an existing export; choose a new `MODEL_DIR` to re-export.

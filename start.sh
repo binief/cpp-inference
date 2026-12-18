@@ -7,14 +7,16 @@ if [[ "${1:-}" == "--help" ]]; then
   cat <<'EOF'
 Usage: ./start.sh
 Starts a local OpenAI-compatible TinyLlama chat endpoint. By default it uses
-Playwright MCP for browser search and Fetch MCP for page retrieval, then
-downloads/exports the model on the first run. Environment overrides: HOST, PORT,
-MODEL_DIR, MODEL_SOURCE, MODEL_CONTEXT, MAX_OUTPUT_TOKENS, OPENAI_API_KEY,
-OMP_NUM_THREADS, PYTHON_BIN, VENV_DIR, WEB_SEARCH_BACKEND, WEB_SEARCH_COUNT,
-MCP_PLAYWRIGHT_COMMAND, MCP_FETCH_COMMAND, MCP_SEARCH_URL, PLAYWRIGHT_INSTALL_DIR,
-MCP_SERVER_PATH, MCP_INSTALL_DIR, and optional BRAVE_SEARCH_API_KEY/
-BRAVE_SEARCH_COUNTRY. The old web-search-mcp backend remains selectable with
-WEB_SEARCH_BACKEND=legacy-mcp. See README.md.
+Playwright MCP for browser search and Fetch MCP for page retrieval. Select the
+keyless free-search-mcp alternative with WEB_SEARCH_BACKEND=free-search. The
+script downloads/exports the model on the first run. Environment overrides:
+HOST, PORT, MODEL_DIR, MODEL_SOURCE, MODEL_CONTEXT, MAX_OUTPUT_TOKENS,
+OPENAI_API_KEY, OMP_NUM_THREADS, PYTHON_BIN, VENV_DIR, WEB_SEARCH_BACKEND,
+WEB_SEARCH_COUNT, MCP_FREE_SEARCH_COMMAND, MCP_PLAYWRIGHT_COMMAND,
+MCP_FETCH_COMMAND, MCP_SEARCH_URL, PLAYWRIGHT_INSTALL_DIR, MCP_SERVER_PATH,
+MCP_INSTALL_DIR, and optional BRAVE_SEARCH_API_KEY/BRAVE_SEARCH_COUNTRY. The old
+web-search-mcp backend remains selectable with WEB_SEARCH_BACKEND=legacy-mcp.
+See README.md.
 EOF
   exit 0
 fi
@@ -35,12 +37,13 @@ WEB_SEARCH_BACKEND="${WEB_SEARCH_BACKEND:-mcp}"
 WEB_SEARCH_COUNT="${WEB_SEARCH_COUNT:-3}"
 MCP_INSTALL_DIR="${MCP_INSTALL_DIR:-$ROOT/build/web-search-mcp}"
 MCP_SERVER_PATH="${MCP_SERVER_PATH:-}"
+MCP_FREE_SEARCH_COMMAND="${MCP_FREE_SEARCH_COMMAND:-uvx free-search-mcp}"
 MCP_PLAYWRIGHT_COMMAND="${MCP_PLAYWRIGHT_COMMAND:-npx --yes @playwright/mcp@latest --headless --no-sandbox}"
 MCP_FETCH_COMMAND="${MCP_FETCH_COMMAND:-uvx mcp-server-fetch}"
 PLAYWRIGHT_INSTALL_DIR="${PLAYWRIGHT_INSTALL_DIR:-$ROOT/build/playwright-mcp}"
 case "$WEB_SEARCH_BACKEND" in
-  mcp|legacy-mcp|brave|off) ;;
-  *) echo 'WEB_SEARCH_BACKEND must be mcp, legacy-mcp, brave, or off.' >&2; exit 2 ;;
+  mcp|free-search|legacy-mcp|brave|off) ;;
+  *) echo 'WEB_SEARCH_BACKEND must be mcp, free-search, legacy-mcp, brave, or off.' >&2; exit 2 ;;
 esac
 if ! [[ "$WEB_SEARCH_COUNT" =~ ^[1-5]$ ]]; then
   echo 'WEB_SEARCH_COUNT must be between 1 and 5.' >&2; exit 2
@@ -48,12 +51,18 @@ fi
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 BASE_PY="${PYTHON_BIN:-python3}"
 
+if [[ "$WEB_SEARCH_BACKEND" == free-search && "$MCP_FREE_SEARCH_COMMAND" == 'uvx free-search-mcp' ]] &&
+   ! command -v uvx >/dev/null 2>&1; then
+  echo 'Free Search MCP requires uvx (install uv) or set MCP_FREE_SEARCH_COMMAND to another stdio server command.' >&2
+  exit 1
+fi
+
 # The default workflow starts the supplied stdio MCP servers on demand:
 # Playwright searches with a headless Chromium browser, and Fetch retrieves
 # only the candidate URLs returned by that search.
 if [[ "$WEB_SEARCH_BACKEND" == mcp ]]; then
   if ! command -v node >/dev/null 2>&1; then
-    echo 'Playwright MCP requires Node.js 20+; install Node.js 20+ or select WEB_SEARCH_BACKEND=brave.' >&2
+    echo 'Playwright MCP requires Node.js 20+; install Node.js 20+ or select WEB_SEARCH_BACKEND=free-search or brave.' >&2
     exit 1
   fi
   NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
@@ -260,4 +269,4 @@ exec "$PY" tools/openai_server.py --model "$MODEL_DIR" --engine "$ROOT/build/cpu
   --host "$HOST" --port "$PORT" --max-output "$MAX_OUTPUT_TOKENS" \
   --search-backend "$WEB_SEARCH_BACKEND" --search-count "$WEB_SEARCH_COUNT" \
   --mcp-server "$MCP_SERVER_PATH" --playwright-command "$MCP_PLAYWRIGHT_COMMAND" \
-  --fetch-command "$MCP_FETCH_COMMAND"
+  --fetch-command "$MCP_FETCH_COMMAND" --free-search-command "$MCP_FREE_SEARCH_COMMAND"

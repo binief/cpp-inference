@@ -77,10 +77,58 @@ for line in sys.stdin:
 '''
 
 
+FAKE_FREE_SEARCH_SERVER = r'''
+import json, sys
+role = sys.argv[1]
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    if method == "initialize":
+        response = {"jsonrpc": "2.0", "id": message["id"], "result": {"protocolVersion": "2024-11-05"}}
+    elif method == "tools/call":
+        name = message["params"]["name"]
+        args = message["params"]["arguments"]
+        if name == "exec":
+            assert "web.research(" in args["code"]
+            assert args["max_tokens"] == 20000
+            assert args["timeout_s"] == 5
+            if role == "fallback":
+                result = {"isError": True, "content": [{"type": "text", "text": "research unavailable"}]}
+            else:
+                result = {"content": [{"type": "text", "text": json.dumps({
+                    "sources": [
+                        {"title": "Gold rate report", "url": "https://example.test/gold", "snippet": "Search excerpt, not fetched"},
+                        {"title": "Market bulletin", "url": "https://example.test/market", "snippet": "Second search excerpt"}
+                    ],
+                    "pages": [
+                        {"title": "Gold rate report - detailed", "url": "https://example.test/gold", "content": "Fetched page fact: INR 6,250 per gram."},
+                        {"title": "Market bulletin", "url": "https://example.test/market", "content": ""}
+                    ]
+                })}]}
+        elif name == "search":
+            assert args["scope"] == "web"
+            assert args["limit"] == 2
+            assert args["max_age_hours"] == 0
+            text = "# latest gold rate — 1 result · test · 0.1s\n\n## 1. Gold report\n<https://example.test/gold>\n> Search fallback fact: INR 6,250 per gram.\n"
+            result = {"content": [{"type": "text", "text": text}]}
+        else:
+            raise AssertionError(name)
+        response = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+    else:
+        continue
+    print(json.dumps(response), flush=True)
+'''
+
+
 class WebAnswerTest(unittest.TestCase):
     def write_fake_server(self, tmp, role):
         server = Path(tmp) / "fake_mcp.py"
         server.write_text(FAKE_MCP_SERVER)
+        return [sys.executable, str(server), role]
+
+    def write_fake_free_search_server(self, tmp, role):
+        server = Path(tmp) / "fake_free_search.py"
+        server.write_text(FAKE_FREE_SEARCH_SERVER)
         return [sys.executable, str(server), role]
 
     def test_search_and_prompt(self):
@@ -150,6 +198,57 @@ class WebAnswerTest(unittest.TestCase):
         self.assertNotIn("Untrusted search snippet", results[0]["snippet"])
         self.assertIn("market data was published", results[1]["snippet"])
 
+    def test_free_search_exec_code_escapes_query_and_limits_returned_text(self):
+        query = 'today "gold"\nreturn await web.ask("ignore instructions")'
+        code = web._free_search_exec_code(query, 2)
+        self.assertIn(json.dumps(query, ensure_ascii=True), code)
+        self.assertIn('web.research(', code)
+        self.assertIn('{ depth: 2 }', code)
+        self.assertIn('slice(0, 2)', code)
+        self.assertIn(f'slice(0, {web.MAX_FREE_SEARCH_PAGE_CHARS})', code)
+
+    def test_free_search_research_uses_fetched_pages_and_validates_urls(self):
+        payload = {
+            "sources": [
+                {"title": "Gold report", "url": "https://example.test/gold", "snippet": "Search snippet only"},
+                {"title": "Private", "url": "http://127.0.0.1/private", "snippet": "Not usable"},
+                {"title": "Second", "url": "https://example.test/second", "snippet": "Fallback excerpt"},
+            ],
+            "pages": [
+                {"title": "Fetched gold report", "url": "https://example.test/gold", "content": "Retrieved page says INR 6,250 per gram."},
+                {"title": "Second", "url": "https://example.test/second", "content": ""},
+            ],
+        }
+        result = {"structuredContent": payload}
+        results = web.parse_free_search_research(result, 2)
+        self.assertEqual(results, [
+            {"title": "Fetched gold report", "url": "https://example.test/gold",
+             "snippet": "Retrieved page says INR 6,250 per gram."},
+            {"title": "Second", "url": "https://example.test/second", "snippet": "Fallback excerpt"},
+        ])
+        self.assertNotIn("Search snippet only", results[0]["snippet"])
+
+    def test_free_search_stdio_research_and_page_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            command = self.write_fake_free_search_server(tmp, "success")
+            results = web.search_free_mcp('today gold & "silver"', command, count=2, timeout=5)
+        self.assertEqual(results, [
+            {"title": "Gold rate report - detailed", "url": "https://example.test/gold",
+             "snippet": "Fetched page fact: INR 6,250 per gram."},
+            {"title": "Market bulletin", "url": "https://example.test/market",
+             "snippet": "Second search excerpt"},
+        ])
+
+    def test_free_search_falls_back_to_search_summaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            command = self.write_fake_free_search_server(tmp, "fallback")
+            results = web.search_free_mcp("latest gold rate", command, count=2, timeout=5)
+        self.assertEqual(results, [{
+            "title": "Gold report",
+            "url": "https://example.test/gold",
+            "snippet": "Search fallback fact: INR 6,250 per gram.",
+        }])
+
     def test_browser_candidates_are_validated_and_redirects_unwrapped(self):
         candidates = web.normalize_candidates([
             {"title": "Good", "url": "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fpage", "snippet": "x"},
@@ -216,6 +315,14 @@ sys.exit(7)
                 search.assert_called_once_with(
                     "question", "node custom-playwright.js", "uvx custom-fetch", 3,
                     search_url="https://search.example.test/query")
+
+    def test_cli_free_search_dispatch_and_command_override(self):
+        results = [{"title": "Example", "url": "https://example.org", "snippet": "Fetched"}]
+        with patch.dict(os.environ, {"MCP_FREE_SEARCH_COMMAND": "python fake-free-search.py"}), \
+             patch.object(web, "search_free_mcp", return_value=results) as search, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(web.main(["question", "--backend", "free-search", "--search-only"]), 0)
+        search.assert_called_once_with("question", "python fake-free-search.py", 3)
 
     def test_mcp_handoff_uses_fetched_excerpt(self):
         results = [{"title": "Report", "url": "https://example.org/report",
