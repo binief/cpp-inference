@@ -58,16 +58,15 @@ no specific throughput is guaranteed.
 ## Optional web search
 
 `tools/web_answer.py` adds an opt-in search-and-answer workflow without adding a
-network dependency to the C++ engine. It uses the Brave Search API and Python's
-standard library, prints numbered source URLs, and passes result **snippets** to
-`cpu_llm` as prompt context. It does not fetch or verify full pages. The search
-provider receives your question and may charge for API requests; check its terms
-and pricing. Do not send sensitive information. Internet access must be enabled
-in the notebook, and you must provide your own Brave Search API key.
+network dependency to the C++ engine. It uses the same `web-search-mcp` server
+installed by `start.sh` by default, prints numbered source URLs, and passes
+result **snippets** to `cpu_llm` as prompt context. It does not fetch or verify
+full pages. Ensure `./start.sh` has installed the MCP server first, or pass
+`--mcp-server` pointing to an existing installation. Search terms leave your
+machine; do not send sensitive information. To use Brave instead, pass
+`--backend brave` and set `BRAVE_SEARCH_API_KEY` using a secret manager.
 
-For example, after building the engine, set `BRAVE_SEARCH_API_KEY` in your
-notebook environment (prefer Kaggle Secrets; do not put the key in a notebook
-that you publish), then run:
+For example, after running `./start.sh` once to install the MCP server:
 
 ```bash
 python3 tools/web_answer.py "What is the latest news about space exploration?" --search-only
@@ -84,6 +83,36 @@ are not checked for accuracy. Verify the printed URLs and claims independently.
 Long queries or search snippets can exceed the model's context length; use fewer
 results or a shorter question. The provider or network can also fail; in that case
 the tool reports an error and does not generate an answer.
+
+### Live search in the AnythingLLM-compatible API
+
+The OpenAI-compatible endpoint searches **before every reply** by default, passes
+live result excerpts into the model prompt, tells the model not to answer from
+memory, and appends the retrieved excerpts and source links to the reply. It
+uses snippets, not full pages. If search fails or returns no usable results,
+the endpoint returns an error instead of silently answering from model memory.
+The model can still misread snippets, so verify important details at the linked
+pages.
+
+By default, `start.sh` installs and uses the `web-search-mcp` server (pinned to
+release `v0.3.2`) automatically. It clones the server into the ignored
+`build/web-search-mcp` directory, installs npm dependencies, builds it, and
+installs Playwright Chromium and Firefox. This requires Node.js 18+, npm 8+,
+Git, and internet access; no Brave API key is required. Later starts reuse the
+installation and ensure the browsers are present. Set `MCP_INSTALL_DIR` to change
+the install location, or set `MCP_SERVER_PATH` to an already-built
+`dist/index.js` to use an existing MCP server instead of installing one.
+
+The MCP server uses multiple search engines and may launch headless browsers.
+Search queries leave the notebook and are sent to the search engines; do not
+include sensitive information. If you prefer Brave Search instead, set
+`WEB_SEARCH_BACKEND=brave` and provide `BRAVE_SEARCH_API_KEY` through Kaggle
+Secrets (never commit or share the key). `BRAVE_SEARCH_COUNTRY` filters Brave
+results (default `IN`). `WEB_SEARCH_COUNT` controls the result count (1–5,
+default 3). `WEB_SEARCH_BACKEND=off` explicitly disables search and returns to
+ungrounded model-only answers; it is not recommended for current facts. If the
+search provider fails, requests return HTTP 503 rather than falling back to
+model memory.
 
 Run the search helper's offline tests with:
 
@@ -130,34 +159,23 @@ OpenMP), run:
 python3 -m unittest discover -s tests -p 'test_tiny_training.py' -v
 ```
 
-### Alternative: web-search-mcp
+### MCP provider for the standalone search helper
 
-The helper can also call the independently installed
-[web-search-mcp](https://github.com/mrkrsl/web-search-mcp) server over MCP
-stdio. This is optional and does not add llama.cpp to the C++ engine. Its
-`get-web-search-summaries` tool searches without a Brave API key and returns
-snippets; the helper does not call its full-page extraction tool. The server
-uses Node.js and may launch Playwright browsers, consuming extra RAM and CPU;
-search providers can block automated traffic, so success is not guaranteed.
-
-Install the external server separately, following its installation instructions
-(Node.js, npm and Playwright browsers are required). For example, on Kaggle:
+The default API-server setup above installs the pinned
+[web-search-mcp](https://github.com/mrkrsl/web-search-mcp) release and its
+Playwright browsers under `build/web-search-mcp`. The standalone
+`tools/web_answer.py` command can reuse it after `start.sh` has installed it:
 
 ```bash
-git clone https://github.com/mrkrsl/web-search-mcp.git /kaggle/working/web-search-mcp
-(cd /kaggle/working/web-search-mcp && npm install && npx playwright install && npm run build)
-python3 tools/web_answer.py 'Latest space exploration news' --backend mcp \
-  --mcp-server /kaggle/working/web-search-mcp/dist/index.js --search-only
+python3 tools/web_answer.py 'Latest space exploration news' \
+  --backend mcp --mcp-server ./build/web-search-mcp/dist/index.js --search-only
 ```
 
-Remove `--search-only` and add `--model <model-dir>` to pass snippets into the
-engine. The same limitations apply: the tiny test model (including the toy-trained
-version) cannot give reliable answers, and prompts may exceed the context limit.
-Search terms leave your machine, search results are untrusted, and generated
-citations are not verified. The MCP process is started only when selected and
-is stopped after the request. The integration expects the upstream tool's
-current Markdown summary format; incompatible upstream changes may require an
-update. Check upstream code and dependencies before installing or running them.
+The MCP server searches without a Brave API key and returns result snippets for
+this helper. Search providers can block automated traffic, so results are not
+guaranteed. Search terms leave your machine; snippets and citations are
+untrusted and should be checked at their source pages. The MCP process is
+started only for each search and stopped afterward.
 
 ## Experimental TinyLlama inference
 
@@ -214,7 +232,8 @@ python3 -m unittest discover -s tests -p 'test_tinyllama.py' -v
 ## One-command OpenAI-compatible endpoint
 
 On a **Linux x86-64 CPU with AVX2 and FMA**, Python 3 with `venv`/pip, g++
-(with OpenMP), internet access, and adequate RAM/disk:
+(with OpenMP), Git, Node.js 18+, npm 8+, internet access, and adequate
+RAM/disk (or select Brave search with `WEB_SEARCH_BACKEND=brave`):
 
 ```bash
 git clone https://github.com/binief/cpp-inference.git
@@ -236,8 +255,8 @@ In another terminal, or another notebook cell if the server was launched as a
 background subprocess, test it with:
 
 ```bash
-curl http://127.0.0.1:8000/v1/chat/completions \\
-  -H 'Content-Type: application/json' \\
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
   -d '{"model":"tinyllama","messages":[{"role":"user","content":"Hello!"}],"max_tokens":64,"temperature":0}'
 ```
 
@@ -245,8 +264,8 @@ Request an OpenAI-compatible SSE response with `stream: true` (use `curl -N` to
 disable curl's output buffering):
 
 ```bash
-curl -N http://127.0.0.1:8000/v1/chat/completions \\
-  -H 'Content-Type: application/json' \\
+curl -N http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
   -d '{"model":"tinyllama","messages":[{"role":"user","content":"Hello!"}],"max_tokens":64,"stream":true,"stream_options":{"include_usage":true}}'
 ```
 
@@ -266,8 +285,9 @@ from outside requires networking provided and secured by the environment.
   for the model ID `tinyllama` with text-only `system`, `user`, and `assistant`
   messages. Requests can use ordinary JSON responses or SSE (`"stream": true`);
   optional `stream_options: {"include_usage": true}` adds a final usage chunk.
-  The model stays loaded and requests are processed one at a time. The endpoint
-  does **not** automatically search the web.
+  By default, every request first performs live web search and includes numbered
+  source links in the answer; configure a search provider as described above.
+  The model stays loaded and requests are processed one at a time.
 - Only greedy decoding (`temperature: 0`, `top_p: 1`, `n: 1`) is supported;
   omitted temperature defaults to greedy. Tools, images, and other unsupported
   parameters return an error rather than being silently ignored.
@@ -283,7 +303,10 @@ from outside requires networking provided and secured by the environment.
   as-is. Kaggle may restrict inbound access regardless of bind address.
 - Optional environment settings: `PORT` (default 8000), `HOST`, `MODEL_DIR`,
   `MODEL_SOURCE`, `MODEL_CONTEXT` (first export only), `MAX_OUTPUT_TOKENS`,
-  `OMP_NUM_THREADS`, `PYTHON_BIN`, `VENV_DIR`, and `BUILD_JOBS`. For example,
+  `OMP_NUM_THREADS`, `PYTHON_BIN`, `VENV_DIR`, and `BUILD_JOBS`. Search settings:
+  `BRAVE_SEARCH_API_KEY`, `BRAVE_SEARCH_COUNTRY` (default `IN`),
+  `WEB_SEARCH_BACKEND` (`mcp` by default, or `brave`/`off`), `WEB_SEARCH_COUNT`
+  (1–5, default 3), `MCP_SERVER_PATH`, and `MCP_INSTALL_DIR`. For example,
   `PORT=8080 OMP_NUM_THREADS=3 ./start.sh`. Changing `MODEL_CONTEXT` does not
   modify an existing export; choose a new `MODEL_DIR` to re-export.
 
