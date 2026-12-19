@@ -90,9 +90,12 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 The launcher starts with Qwen's suggested sampling values: temperature 0.7,
-top-p 0.8, top-k 20, and min-p 0.0. Override them with `TEMPERATURE`, `TOP_P`,
-`TOP_K`, or `MIN_P` if your evaluation calls for different settings. To reserve
-a longer response alongside a 65,536-token input, start the server as follows:
+top-p 0.8, top-k 20, and min-p 0.0. It also enables llama.cpp's Jinja tool
+calling and disables Qwen's hidden reasoning channel so tool calls are exposed
+as OpenAI-compatible `tool_calls`. Override sampling with `TEMPERATURE`,
+`TOP_P`, `TOP_K`, or `MIN_P` if your evaluation calls for different settings.
+To reserve a longer response alongside a 65,536-token input, start the server
+as follows:
 
 ```bash
 CTX_SIZE=73728 THREADS=2 bash experiments/qwen3_cpu/serve.sh
@@ -128,6 +131,55 @@ context, pass the same size to the adapter—for example,
 `python3 experiments/qwen3_cpu/search_answer.py --context-size 73728 "..."`.
 The wrapper checks prompt tokens plus the requested `--max-tokens` against that
 configured context and shortens or drops low-ranked evidence when needed.
+
+### Automatic, model-initiated search through an OpenAI-compatible gateway
+
+Calling llama-server directly on port `8080` does **not** browse. For tool
+calling, restart any existing server with the updated `serve.sh` (which enables
+Jinja and disables hidden reasoning), then start the gateway in a second
+terminal or notebook cell:
+
+```bash
+python3 experiments/qwen3_cpu/web_search_proxy.py
+```
+
+The default backend is the existing Playwright + Fetch MCP workflow (Node.js /
+`npx` and `uvx` required). For the keyless Free Search MCP provider instead,
+run `python3 experiments/qwen3_cpu/web_search_proxy.py --backend free-search`.
+Other existing choices are `--backend brave` (requires
+`BRAVE_SEARCH_API_KEY`) and `--backend legacy-mcp`.
+
+Point your OpenAI-compatible client at **`http://127.0.0.1:8081/v1`**, not the
+llama-server URL. The gateway adds an internal `web_search` tool and a policy
+asking Qwen to use it for current, recent, or otherwise changing facts, and to
+answer stable-knowledge questions directly. Search is executed only when Qwen
+returns a `web_search` tool call. The gateway fits excerpts against the actual
+llama.cpp tokenizer, gives them back to the model as untrusted evidence, then
+returns the model's final answer. Search failures return an error rather than
+silently falling back to a guess from training data. The proxy supports one
+completion choice (`n=1`) and reserves tool control for its search function;
+client-supplied tools/functions are not supported.
+
+For example, with both processes running:
+
+```bash
+curl http://127.0.0.1:8081/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3-4b-instruct-2507","messages":[{"role":"user","content":"What are the top news stories today? Include source links."}],"max_tokens":384}'
+```
+
+If the server uses a non-default `CTX_SIZE`, pass the same value to the
+proxy—for example, start llama-server with `CTX_SIZE=73728`, then run:
+
+```bash
+python3 experiments/qwen3_cpu/web_search_proxy.py --context-size 73728
+```
+
+The proxy listens on `127.0.0.1:8081` by default. It accepts `--host` and
+`--port` overrides; only bind to `0.0.0.0` on a trusted network and do not
+expose this unauthenticated gateway or llama-server to the public internet.
+Streaming requests are returned as server-sent events, but the proxy waits for
+the search/tool loop and final model response before sending the first event.
 
 This is a setup scaffold, not a claim that the model has been run or benchmarked
 on the user's Kaggle instance. The first evaluation should measure both a normal

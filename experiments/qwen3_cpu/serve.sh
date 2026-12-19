@@ -78,6 +78,7 @@ printf 'Context: %s tokens total; threads: %s; host: %s; port: %s\n' \
   "$CTX_SIZE" "$THREADS" "$HOST" "$PORT"
 printf 'KV cache types: K=%s V=%s\n' "$CACHE_TYPE_K" "$CACHE_TYPE_V"
 
+# Enable OpenAI tool calls and keep hidden reasoning out of the tool-call payload.
 exec "$LLAMA_SERVER_BIN" \
   --model "$MODEL_PATH" \
   --ctx-size "$CTX_SIZE" \
@@ -87,6 +88,8 @@ exec "$LLAMA_SERVER_BIN" \
   --batch-size "$BATCH_SIZE" \
   --ubatch-size "$UBATCH_SIZE" \
   --n-gpu-layers 0 \
+  --jinja \
+  --reasoning off \
   --cache-type-k "$CACHE_TYPE_K" \
   --cache-type-v "$CACHE_TYPE_V" \
   --temp "$TEMPERATURE" \
