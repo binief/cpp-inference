@@ -1,9 +1,12 @@
 # CPU inference engine (experimental)
 
 A standalone C++17 transformer inference prototype targeting AVX2/FMA CPUs,
-including Kaggle CPU instances. It does not use or require llama.cpp. The C++
-runtime uses the standard library and optionally OpenMP; Python dependencies are
-only used by optional training, conversion and web-search tools.
+including Kaggle CPU instances. The prototype's custom C++ runtime uses the
+standard library and optionally OpenMP; it does not use or require llama.cpp.
+Python dependencies are only used by optional training, conversion and
+web-search tools. A separate, optional Qwen3 + llama.cpp CPU experiment is
+scaffolded in [`experiments/qwen3_cpu/`](experiments/qwen3_cpu/README.md); it does
+not replace or validate the custom engine.
 
 **Current status:** the bundled random tiny model is only a pipeline test. There
 is now an experimental FP32 path for Hugging Face TinyLlama, with a Python
